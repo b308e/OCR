@@ -1,0 +1,92 @@
+@import url('https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700;800&family=Caveat:wght@500;600;700&display=swap');
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --blue: #004b9b;
+  --blue-dark: #003366;
+  --blue-deep: #00264d;
+  --blue-soft: #e3edf8;
+  --surface: #ffffff;
+  --bg: #eef2f7;
+  --ink: #14212f;
+  --muted: #5b6b7a;
+  --line: #d3dde7;
+  --green: #0a7d42;
+  --green-bg: #e2f4e9;
+  --red: #cf1f1f;
+  --red-bg: #fde7e7;
+  --amber: #9a6200;
+  --amber-bg: #fdf0d3;
+  --amber-solid: #d98e00;
+}
+
+html { scroll-behavior: smooth; }
+body {
+  font-family: 'Barlow', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  margin: 0;
+}
+.font-hand { font-family: 'Caveat', 'Segoe Script', cursive; }
+.font-mono2 { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; }
+
+.paper {
+  background:
+    radial-gradient(ellipse 90% 60% at 78% 8%, rgba(0,75,155,.05), transparent 60%),
+    linear-gradient(160deg, #fffdf6 0%, #fdfaf0 55%, #f7f1de 100%);
+  box-shadow: 0 18px 40px -18px rgba(0,38,77,.45), 0 2px 8px rgba(0,38,77,.12);
+}
+.paper::before {
+  content: '';
+  position: absolute; inset: 0;
+  background:
+    linear-gradient(115deg, transparent 49.7%, rgba(120,100,60,.10) 50%, transparent 50.4%),
+    linear-gradient(65deg, transparent 49.7%, rgba(120,100,60,.07) 50%, transparent 50.4%);
+  pointer-events: none;
+}
+.barcode {
+  background: repeating-linear-gradient(90deg,
+    #1c2733 0 2px, transparent 2px 4px, #1c2733 4px 7px, transparent 7px 9px,
+    #1c2733 9px 10px, transparent 10px 14px, #1c2733 14px 17px, transparent 17px 19px,
+    #1c2733 19px 20px, transparent 20px 23px, #1c2733 23px 26px, transparent 26px 28px);
+}
+.stamp-edge {
+  background:
+    radial-gradient(circle at 4px 4px, transparent 3px, #fff 3.2px);
+  background-size: 9px 9px;
+  background-position: -4px -4px;
+}
+.foil {
+  background: linear-gradient(112deg, transparent 8%, rgba(255,255,255,.85) 34%, rgba(190,220,255,.55) 48%, rgba(255,255,255,.9) 58%, transparent 86%);
+  mix-blend-mode: screen;
+  backdrop-filter: blur(.4px);
+}
+
+@keyframes scanmove {
+  0% { top: 2%; opacity: 0; }
+  8% { opacity: 1; }
+  92% { opacity: 1; }
+  100% { top: 96%; opacity: 0; }
+}
+.scanline {
+  animation: scanmove 1.05s ease-in-out forwards;
+  background: linear-gradient(90deg, transparent, rgba(0,75,155,.9) 18%, rgba(0,140,255,1) 50%, rgba(0,75,155,.9) 82%, transparent);
+  box-shadow: 0 0 18px 4px rgba(0,120,255,.55), 0 14px 28px -6px rgba(0,120,255,.35);
+}
+@keyframes boxpop {
+  from { opacity: 0; transform: scale(1.06); }
+  to { opacity: 1; transform: scale(1); }
+}
+.box-pop { opacity: 0; animation: boxpop .34s cubic-bezier(.2,1.4,.4,1) forwards; }
+@keyframes fadeup {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.fade-up { animation: fadeup .4s ease both; }
+@keyframes barfill { from { width: 0; } }
+.bar-anim { animation: barfill .7s cubic-bezier(.2,.9,.3,1) both; }
+
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { scrollbar-width: none; }

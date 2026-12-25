@@ -1,0 +1,9 @@
+{
+  "name": "OCR Videocodierung Erfassung",
+  "short_name": "OCR Erfassung",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#eef2f7",
+  "theme_color": "#004b9b",
+  "icons": []
+}

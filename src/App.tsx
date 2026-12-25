@@ -1,0 +1,1730 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import './index.css';
+import {
+  ScanLine, Camera, FileText, CheckCircle2, AlertTriangle, XCircle, Info,
+  Save, Trash2, Search, Download, BookOpen, ClipboardList, FlaskConical,
+  PenLine, RefreshCw, Ruler, Mail, Layers, Eye,
+} from 'lucide-react';
+
+/* ================= Verzeichnis & Parser (bestehend, erweitert) ================= */
+
+type Status = 'AUTO' | 'VORSCHLAG' | 'UNKLAR';
+
+interface DirEntry {
+  plz: string; ort: string; strasse: string; houses: string[]; similarOnly?: boolean;
+}
+const BASE_DIRECTORY: DirEntry[] = [
+  { plz: '1234', ort: 'Teststadt', strasse: 'Musterstraße', houses: ['15', '15a', '15/2', '15d', '22'] },
+  { plz: '1234', ort: 'Teststadt', strasse: 'Münsterstraße', houses: ['22'], similarOnly: true },
+  { plz: '1234', ort: 'Teststadt', strasse: 'Straße des 17. Juni', houses: ['1', '2', '17'] },
+  { plz: '5678', ort: 'Beispieldorf', strasse: 'Am Markt', houses: ['3'] },
+];
+interface Alias { phrase: string[]; target: string; plz?: string }
+const BASE_ALIASES: Alias[] = [{ phrase: ['alte', 'musterallee'], target: 'Musterstraße', plz: '1234' }];
+
+function damerau(a: string, b: string): number {
+  const m = a.length, n = b.length;
+  const d: number[][] = Array.from({ length: m + 1 }, (_, i) =>
+    Array.from({ length: n + 1 }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)));
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+      }
+    }
+  }
+  return d[m][n];
+}
+
+function foldToken(raw: string): string {
+  let t = raw.toLowerCase()
+    .replace(/ß/g, 'ss')
+    .replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue')
+    .replace(/[.,;:]+$/g, '').replace(/^[.,;:]+/g, '');
+  if (t === 'str') t = 'strasse';
+  else if (t.endsWith('str') && t.length > 4) t = t.slice(0, -3) + 'strasse';
+  return t;
+}
+const foldPhrase = (s: string) => s.split(/\s+/).filter(Boolean).map(foldToken);
+
+interface Tok { raw: string; norm: string; used: boolean }
+function tokenize(raw: string): Tok[] {
+  const cleaned = raw.replace(/\b(DE|D)-(?=\d)/gi, '$1 ').replace(/,/g, ' ');
+  return cleaned.split(/\s+/).filter(Boolean)
+    .map((t) => ({ raw: t, norm: foldToken(t), used: false }));
+}
+
+interface Field {
+  key: string; label: string; value: string;
+  percent: number | null; status: Status; note: string;
+}
+interface Segment { text: string; box?: string; kind?: 'green' | 'amber' }
+interface ParseResult {
+  fields: Field[];
+  overall: Status; overallPercent: number; reason: string;
+  errorClasses: string[]; normalized: string;
+  lines: Segment[][]; blockLines: string[];
+  secondCandidate: string | null;
+}
+interface ParseOpts { similarActive?: boolean; foil?: boolean; senderSeparated?: boolean }
+
+function parseAddress(
+  rawInput: string,
+  opts: ParseOpts = {},
+  directory: DirEntry[] = BASE_DIRECTORY,
+  aliases: Alias[] = BASE_ALIASES,
+): ParseResult {
+  const toks = tokenize(rawInput);
+  const normalized = toks.map((t) => t.norm).join(' ');
+  const errors: string[] = [];
+  const reasons: { sev: number; text: string }[] = [];
+  const addErr = (e: string) => { if (!errors.includes(e)) errors.push(e); };
+
+  let land = '';
+  toks.forEach((t) => {
+    if (!t.used && (t.norm === 'de' || t.norm === 'd' || t.norm === 'deutschland')) {
+      land = 'Deutschland'; t.used = true; addErr('Länderkürzel DE/D');
+    }
+  });
+
+  let postfach = '';
+  const pfIdx = toks.findIndex((t) => t.norm === 'postfach');
+  if (pfIdx >= 0) {
+    toks[pfIdx].used = true;
+    const num = toks[pfIdx + 1];
+    if (num && /^\d+$/.test(num.norm)) { postfach = num.raw; num.used = true; }
+    addErr('Sonderfall Postfach');
+    reasons.push({ sev: 2, text: 'Postfach statt Straße – Zustellweg manuell prüfen.' });
+  }
+
+  let co = '';
+  const coIdx = toks.findIndex((t) => t.norm === 'c/o');
+  if (coIdx >= 0) {
+    toks[coIdx].used = true;
+    const parts: string[] = [];
+    for (let i = coIdx + 1; i < toks.length && parts.length < 2; i++) {
+      const t = toks[i];
+      if (t.used || /^\d{4,5}$/.test(t.norm) || t.norm === 'postfach') break;
+      parts.push(t.raw); t.used = true;
+    }
+    co = parts.join(' ');
+    addErr('Sonderfall c/o');
+    reasons.push({ sev: 2, text: 'c/o-Zusatzzeile erkannt – Empfänger über Dritten prüfen.' });
+  }
+  // z. Hd.
+  const zIdx = toks.findIndex((t) => t.norm === 'z.' || t.norm === 'z');
+  if (!co && zIdx >= 0 && toks[zIdx + 1]?.norm.startsWith('hd')) {
+    toks[zIdx].used = true; toks[zIdx + 1].used = true;
+    const parts: string[] = [];
+    for (let i = zIdx + 2; i < toks.length && parts.length < 2; i++) {
+      const t = toks[i];
+      if (t.used || /^\d{4,5}$/.test(t.norm) || t.norm === 'postfach') break;
+      parts.push(t.raw); t.used = true;
+    }
+    co = `z. Hd. ${parts.join(' ')}`.trim();
+    addErr('Sonderfall z. Hd.');
+    reasons.push({ sev: 2, text: 'z.-Hd.-Zusatzzeile erkannt – bitte prüfen.' });
+  }
+
+  interface Cand { entry: DirEntry; dist: number; start: number; end: number; alias: boolean }
+  const candidates: Cand[] = [];
+  for (const al of aliases) {
+    for (let i = 0; i + al.phrase.length <= toks.length; i++) {
+      const win = toks.slice(i, i + al.phrase.length);
+      const dist = win.reduce((s, t, k) => s + damerau(t.norm, al.phrase[k]), 0);
+      if (dist <= 1) {
+        const entry = directory.find((e) => e.strasse === al.target)
+          ?? { plz: al.plz ?? '', ort: '', strasse: al.target, houses: [] };
+        candidates.push({ entry, dist: 0, start: i, end: i + al.phrase.length, alias: true });
+      }
+    }
+  }
+  for (const entry of directory) {
+    const st = foldPhrase(entry.strasse);
+    if (st.length === 0) continue;
+    for (let i = 0; i + st.length <= toks.length; i++) {
+      const win = toks.slice(i, i + st.length);
+      if (win.some((t) => /^\d{4,5}$/.test(t.norm))) continue;
+      const dist = win.reduce((s, t, k) => s + damerau(t.norm, st[k]), 0);
+      candidates.push({ entry, dist, start: i, end: i + st.length, alias: false });
+    }
+  }
+  candidates.sort((a, b) => a.dist - b.dist || (b.end - b.start) - (a.end - a.start));
+  const best = candidates[0];
+  const second = candidates.find((c) => c.entry.strasse !== best?.entry.strasse);
+  const streetAccepted = !!best && best.dist <= 2 && !postfach;
+  let streetEntry: DirEntry | null = null;
+  let rawStreet = '';
+  let streetDist = 99;
+  let aliasUsed = false;
+  if (streetAccepted) {
+    streetEntry = best.entry; streetDist = best.dist; aliasUsed = best.alias;
+    rawStreet = toks.slice(best.start, best.end).map((t) => t.raw).join(' ');
+    toks.slice(best.start, best.end).forEach((t) => { t.used = true; });
+    if (aliasUsed) { addErr('Alias'); reasons.push({ sev: 0, text: `Alias „${rawStreet}“ → ${streetEntry.strasse} (Aliasliste).` }); }
+    else if (streetDist > 0) addErr('Schreibfehler');
+    else if (foldPhrase(rawStreet).join(' ') === foldPhrase(streetEntry.strasse).join(' ')
+      && rawStreet.toLowerCase() !== streetEntry.strasse.toLowerCase()) addErr('Schreibvariante (Str./ß/Umlaut)');
+  }
+  const secondCandidate = second && second.dist <= 4
+    ? `${second.entry.strasse} (Abstand ${second.dist})` : null;
+  const gap = second ? second.dist - (best?.dist ?? 0) : 99;
+
+  let plzRaw = ''; let plzDisplay = ''; let plzStatus: Status = 'UNKLAR';
+  let plzPercent = 30; let plzNote = 'Keine PLZ gelesen.';
+  const plzTok = toks.find((t) => !t.used && /^\d{4,5}$/.test(t.norm));
+  const knownPlz = [...new Set(directory.map((e) => e.plz).filter(Boolean))];
+  if (plzTok) {
+    plzTok.used = true; plzRaw = plzTok.raw;
+    if (knownPlz.includes(plzRaw)) {
+      plzDisplay = plzRaw; plzStatus = 'AUTO'; plzPercent = 98; plzNote = 'Im Verzeichnis.';
+    } else {
+      const near = knownPlz.map((p) => ({ p, d: damerau(plzRaw, p) })).sort((a, b) => a.d - b.d)[0];
+      if (near && near.d <= 1) {
+        plzDisplay = `${plzRaw} → ${near.p}?`; plzStatus = 'VORSCHLAG'; plzPercent = 72;
+        plzNote = `Nicht im Verzeichnis. Vorschlag ${near.p} (Zahlendreher?) – nicht still korrigieren.`;
+        addErr('PLZ-Abweichung');
+        reasons.push({ sev: 2, text: `PLZ ${plzRaw} gibt es nicht – Vorschlag ${near.p}, bitte bestätigen.` });
+      } else {
+        plzDisplay = plzRaw; plzStatus = 'UNKLAR'; plzPercent = 38;
+        plzNote = 'PLZ nicht im Verzeichnis – reales Verzeichnis/CSV-Import nötig.';
+        addErr('PLZ unbekannt');
+        reasons.push({ sev: 3, text: `PLZ ${plzRaw} ist unbekannt.` });
+      }
+    }
+  } else {
+    addErr('PLZ fehlt');
+    reasons.push({ sev: 3, text: 'Keine PLZ gelesen.' });
+  }
+
+  let ortDisplay = ''; let rawOrt = ''; let ortStatus: Status = 'UNKLAR';
+  let ortPercent = 30; let ortNote = 'Kein Ort gelesen.';
+  const orte = [...new Set(directory.map((e) => e.ort).filter(Boolean))];
+  let ortBest: { ort: string; dist: number; tok: Tok } | null = null;
+  for (const t of toks) {
+    if (t.used || /^\d+$/.test(t.norm)) continue;
+    for (const o of orte) {
+      const d = damerau(t.norm, foldToken(o));
+      if (!ortBest || d < ortBest.dist) ortBest = { ort: o, dist: d, tok: t };
+    }
+  }
+  if (ortBest && ortBest.dist <= 2) {
+    ortBest.tok.used = true; rawOrt = ortBest.tok.raw; ortDisplay = ortBest.ort;
+    if (ortBest.dist === 0) { ortStatus = 'AUTO'; ortPercent = 98; ortNote = 'Passt zu PLZ/Verzeichnis.'; }
+    else {
+      ortStatus = 'AUTO'; ortPercent = 86; ortNote = `Schreibfehler korrigiert: „${rawOrt}“ → ${ortDisplay}.`;
+      addErr('Schreibfehler');
+    }
+  } else if (plzTok) {
+    const after = toks[toks.indexOf(plzTok) + 1];
+    if (after && !after.used && !/^\d+$/.test(after.norm)) {
+      after.used = true; rawOrt = after.raw; ortDisplay = after.raw;
+      ortStatus = 'UNKLAR'; ortPercent = 40; ortNote = 'Ort nicht im Verzeichnis.';
+      addErr('Ort unbekannt');
+      reasons.push({ sev: 3, text: `Ort „${ortDisplay}“ ist unbekannt.` });
+    }
+  }
+
+  let house = ''; let zusatz = ''; let houseDisplay = '';
+  let houseStatus: Status = 'UNKLAR'; let housePercent = 30;
+  let houseNote = 'Keine Hausnummer gelesen.';
+  const houseRe = /^(\d{1,3})([a-z]|\/\d{1,2})?$/;
+  let houseTok: Tok | undefined;
+  if (streetAccepted && best) {
+    for (let i = best.end; i < Math.min(best.end + 2, toks.length); i++) {
+      if (!toks[i].used && houseRe.test(toks[i].norm)) { houseTok = toks[i]; break; }
+    }
+  }
+  if (!houseTok) houseTok = toks.find((t) => !t.used && houseRe.test(t.norm) && t.norm !== plzRaw);
+  if (houseTok && !postfach) {
+    houseTok.used = true;
+    const m = houseTok.norm.match(houseRe)!;
+    house = m[1]; zusatz = m[2] ?? '';
+    houseDisplay = houseTok.raw;
+    const next = toks[toks.indexOf(houseTok) + 1];
+    if (!zusatz && next && !next.used && /^[a-z]$/.test(next.norm)) {
+      zusatz = next.norm; next.used = true;
+      houseDisplay = `${house} ${zusatz}`;
+      addErr('Hausnummern-Zusatz');
+    } else if (zusatz) addErr('Hausnummern-Zusatz');
+    const key = (house + zusatz).toLowerCase();
+    if (streetEntry && streetEntry.houses.length > 0) {
+      if (streetEntry.houses.includes(key)) {
+        houseStatus = 'AUTO'; housePercent = 97;
+        houseNote = `Im Verzeichnis (${streetEntry.strasse} ${streetEntry.houses.join(', ')}).`;
+      } else {
+        houseStatus = 'UNKLAR'; housePercent = 42;
+        houseNote = `${houseDisplay} steht nicht im Verzeichnis – wird nicht korrigiert.`;
+        addErr('Hausnummer nicht im Verzeichnis');
+        reasons.push({ sev: 3, text: `Hausnummer ${houseDisplay} nicht im Verzeichnis – nie still korrigieren.` });
+      }
+    } else {
+      houseStatus = 'VORSCHLAG'; housePercent = 70; houseNote = 'Ohne Straßen-Treffer nicht prüfbar.';
+    }
+  } else if (!postfach) {
+    addErr('Hausnummer fehlt');
+    reasons.push({ sev: 3, text: 'Keine Hausnummer gelesen.' });
+  }
+
+  const rest = toks.filter((t) => !t.used).map((t) => t.raw);
+  const name = rest.join(' ');
+  if (opts.senderSeparated) addErr('Absender abgetrennt');
+
+  let streetStatus: Status = 'UNKLAR'; let streetPercent = 32;
+  let streetValue = '—'; let streetNote = 'Keine Straße im Verzeichnis gefunden.';
+  if (postfach) {
+    streetStatus = 'VORSCHLAG'; streetPercent = 55;
+    streetValue = '— (Postfach)'; streetNote = 'Sonderfall: Postfach statt Straße.';
+  } else if (streetEntry) {
+    streetValue = streetEntry.strasse;
+    if (aliasUsed) {
+      streetStatus = 'AUTO'; streetPercent = 90;
+      streetNote = `Alias „${rawStreet}“ → ${streetEntry.strasse}.`;
+    } else if (streetDist === 0) {
+      streetStatus = 'AUTO'; streetPercent = 97;
+      streetNote = rawStreet.toLowerCase() === streetEntry.strasse.toLowerCase()
+        ? 'Exakt im Verzeichnis.' : `Normalisiert: „${rawStreet}“ → ${streetEntry.strasse}.`;
+    } else if (opts.similarActive && second && second.dist <= 3) {
+      streetStatus = 'VORSCHLAG'; streetPercent = 74;
+      streetNote = `„${rawStreet}“ – ähnlich: ${second.entry.strasse} unter gleicher PLZ. Abstand zum 2. Kandidaten zu klein.`;
+      addErr('Ähnliche Straße');
+      reasons.push({ sev: 2, text: `Ähnliche Straße ${second.entry.strasse} unter PLZ ${streetEntry.plz} – Vorschlag statt Automatik.` });
+    } else if (gap <= 1) {
+      streetStatus = 'VORSCHLAG'; streetPercent = 72;
+      streetNote = `„${rawStreet}“ – 2. Kandidat zu nah (${secondCandidate}).`;
+      addErr('Ähnliche Straße');
+      reasons.push({ sev: 2, text: 'Abstand zum zweiten Kandidaten zu klein für Automatik.' });
+    } else {
+      streetStatus = 'AUTO'; streetPercent = streetDist === 1 ? 88 : 78;
+      streetNote = `Schreibfehler korrigiert: „${rawStreet}“ → ${streetEntry.strasse} (Abstand ${streetDist}, 2. Kandidat: ${secondCandidate ?? 'keiner'}).`;
+      reasons.push({ sev: 0, text: `Schreibfehler „${rawStreet}“ eindeutig korrigiert.` });
+    }
+  } else {
+    addErr('Straße unbekannt');
+    reasons.push({ sev: 3, text: 'Straße nicht im Verzeichnis gefunden.' });
+  }
+
+  if (opts.foil) {
+    addErr('Folienreflexion');
+    streetPercent = Math.max(40, streetPercent - 20);
+    if (house) housePercent = Math.max(40, housePercent - 14);
+    if (streetStatus === 'AUTO') streetStatus = 'VORSCHLAG';
+    streetNote += ' Folienreflexion über der Zeile senkt die Sicherheit.';
+    reasons.push({ sev: 2, text: 'Folienreflexion über Straße/Hausnummer – Lesesicherheit gesenkt.' });
+  }
+
+  const fields: Field[] = [
+    {
+      key: 'name', label: 'Name / Zusatzzeile', value: name || '—',
+      percent: name ? 94 : null, status: 'AUTO',
+      note: name ? 'Empfängerzeile gelesen.' : 'Keine Namenszeile gelesen.',
+    },
+    { key: 'strasse', label: 'Straße', value: streetValue, percent: streetPercent, status: streetStatus, note: streetNote },
+    {
+      key: 'hausnr', label: 'Hausnummer', value: house || '—',
+      percent: postfach ? null : housePercent,
+      status: postfach ? 'AUTO' : houseStatus,
+      note: postfach ? 'Entfällt bei Postfach.' : houseNote,
+    },
+    {
+      key: 'zusatz', label: 'Zusatz', value: zusatz || '—',
+      percent: zusatz ? 95 : null, status: 'AUTO',
+      note: zusatz ? `Zusatz „${zusatz}“ bleibt erhalten, wird nie verworfen.` : 'Kein Zusatz gelesen.',
+    },
+    { key: 'plz', label: 'PLZ', value: plzDisplay || '—', percent: plzPercent, status: plzStatus, note: plzNote },
+    { key: 'ort', label: 'Ort', value: ortDisplay || '—', percent: ortPercent, status: ortStatus, note: ortNote },
+  ];
+  if (co) fields.splice(1, 0, {
+    key: 'co', label: 'c/o · z. Hd.', value: co, percent: 88, status: 'VORSCHLAG',
+    note: 'Zusatzzeile über Dritten.',
+  });
+  if (postfach) fields.splice(2, 0, {
+    key: 'postfach', label: 'Postfach', value: postfach, percent: 93, status: 'VORSCHLAG',
+    note: 'Sonderfall statt Straße/Hausnummer.',
+  });
+  if (land) fields.push({
+    key: 'land', label: 'Land', value: land, percent: 96, status: 'AUTO',
+    note: 'DE/D vor der PLZ normalisiert.',
+  });
+
+  const sevOf = (s: Status) => (s === 'UNKLAR' ? 3 : s === 'VORSCHLAG' ? 2 : 0);
+  const worst = Math.max(...fields.filter((f) => f.percent !== null).map((f) => sevOf(f.status)), 0);
+  const overall: Status = worst >= 3 ? 'UNKLAR' : worst >= 2 ? 'VORSCHLAG' : 'AUTO';
+  const scored = fields.filter((f) => f.percent !== null);
+  let overallPercent = Math.round(scored.reduce((s, f) => s + (f.percent ?? 0), 0) / Math.max(1, scored.length));
+  if (overall === 'UNKLAR') overallPercent = Math.min(overallPercent, 64);
+  if (overall === 'VORSCHLAG') overallPercent = Math.min(overallPercent, 86);
+  reasons.sort((a, b) => b.sev - a.sev);
+  const reason = reasons[0]?.text
+    ?? (overall === 'AUTO' ? 'Alle Felder eindeutig im Verzeichnis.' : 'Bitte prüfen.');
+
+  const plzFirst = plzTok && best ? toks.indexOf(plzTok) < best.start : false;
+  const streetSegs: Segment[] = postfach
+    ? [{ text: `Postfach ${postfach}`, box: 'Postfach', kind: 'amber' }]
+    : [
+        ...(rawStreet ? [{ text: rawStreet, box: 'Straße', kind: 'green' as const }] : []),
+        ...(houseDisplay
+          ? zusatz && houseDisplay.includes(' ')
+            ? [
+                { text: house, box: 'Hausnummer', kind: 'green' as const },
+                { text: zusatz, box: 'Zusatz', kind: 'green' as const },
+              ]
+            : [{ text: houseDisplay, box: zusatz ? 'Hausnr. + Zusatz' : 'Hausnummer', kind: 'green' as const }]
+          : []),
+      ];
+  const plzSegs: Segment[] = [
+    ...(land ? [{ text: 'D-', box: 'Land', kind: 'green' as const }] : []),
+    ...(plzRaw ? [{ text: plzRaw, box: 'PLZ', kind: plzStatus === 'AUTO' ? 'green' as const : 'amber' as const }] : []),
+    ...(rawOrt ? [{ text: rawOrt, box: 'Ort', kind: 'green' as const }] : []),
+  ];
+  const lines: Segment[][] = [];
+  if (name) lines.push([{ text: name }]);
+  if (co) lines.push([{ text: co.startsWith('z.') ? co : `c/o ${co}`, box: 'c/o', kind: 'amber' }]);
+  if (plzFirst && !postfach) { lines.push(plzSegs, streetSegs); }
+  else { lines.push(streetSegs, plzSegs); }
+  const cleanLines = lines.filter((l) => l.length > 0);
+  if (cleanLines.length === 0) cleanLines.push([{ text: rawInput || '—' }]);
+
+  const blockLines: string[] = [];
+  if (name) blockLines.push(name);
+  if (co) blockLines.push(co.startsWith('z.') ? co : `c/o ${co}`);
+  if (postfach) blockLines.push(`Postfach ${postfach}`);
+  else if (streetEntry) blockLines.push(`${streetEntry.strasse}${houseDisplay ? ' ' + houseDisplay : ''}`);
+  else if (rawStreet || houseDisplay) blockLines.push(`${rawStreet} ${houseDisplay}`.trim());
+  if (plzDisplay || ortDisplay) blockLines.push(`${plzDisplay} ${ortDisplay}`.trim());
+  if (land) blockLines.push(land);
+  if (blockLines.length === 0) blockLines.push('—');
+
+  return {
+    fields, overall, overallPercent, reason,
+    errorClasses: errors, normalized,
+    lines: cleanLines, blockLines, secondCandidate,
+  };
+}
+
+/* ================= Briefformate ================= */
+
+interface FormatDef { name: string; w: number | null; h: number | null; ratio: number }
+const FORMATS: FormatDef[] = [
+  { name: 'DL', w: 220, h: 110, ratio: 220 / 110 },
+  { name: 'C6', w: 162, h: 114, ratio: 162 / 114 },
+  { name: 'C6/5', w: 229, h: 114, ratio: 229 / 114 },
+  { name: 'C5', w: 229, h: 162, ratio: 229 / 162 },
+  { name: 'C4', w: 324, h: 229, ratio: 324 / 229 },
+  { name: 'quadratisch', w: null, h: null, ratio: 1 },
+  { name: 'unbekannt', w: null, h: null, ratio: 0 },
+];
+
+function estimateFormat(
+  widthMm: number | null, heightMm: number | null, ratioPreset: number | null,
+  windowEnv: string, position: string,
+): { name: string; percent: number; second: string; basis: string } {
+  const hasMm = !!widthMm && !!heightMm && widthMm > 20 && heightMm > 20;
+  const ratio = hasMm
+    ? Math.max(widthMm!, heightMm!) / Math.min(widthMm!, heightMm!)
+    : ratioPreset;
+  if (!ratio) {
+    return {
+      name: 'unbekannt', percent: 25, second: '—',
+      basis: 'Kein Maß und kein Seitenverhältnis angegeben – keine Schätzung möglich.',
+    };
+  }
+  const scored = FORMATS.filter((f) => f.ratio > 0).map((f) => {
+    let score: number;
+    if (hasMm && f.w && f.h) {
+      const a = [widthMm!, heightMm!].sort((x, y) => y - x);
+      const b = [f.w, f.h].sort((x, y) => y - x);
+      const rel = (Math.abs(a[0] - b[0]) / b[0] + Math.abs(a[1] - b[1]) / b[1]) / 2;
+      score = Math.max(4, Math.round(99 - rel * 320));
+    } else {
+      const rel = Math.abs(ratio - f.ratio) / f.ratio;
+      // Ohne absolutes Maß bleibt es eine Schätzung: DL≈C6/5 und C6≈C5≈C4 sind am Verhältnis allein nicht trennbar.
+      score = Math.max(4, Math.round(74 - rel * 260));
+    }
+    if (windowEnv === 'ja' && position === 'mitte-rechts' && (f.name === 'DL' || f.name === 'C6/5')) score += 4;
+    if (position === 'unten-rechts' && (f.name === 'C5' || f.name === 'C4' || f.name === 'C6')) score += 2;
+    return { name: f.name, score: Math.min(99, score) };
+  }).sort((a, b) => b.score - a.score);
+  const top = scored[0];
+  const basis = hasMm
+    ? `Aus gemessenen ${widthMm}×${heightMm} mm, Ausrichtung und Lage des Adressblocks.`
+    : `Nur aus Seitenverhältnis ca. ${ratio.toFixed(2).replace('.', ',')}:1, Ausrichtung und Adressblock-Lage – DL/C6/5 bzw. C6/C5/C4 sind so nicht sicher trennbar.`;
+  return {
+    name: top.score < 35 ? 'unbekannt' : top.name,
+    percent: top.score < 35 ? 30 : top.score,
+    second: scored[1] ? `${scored[1].name} (${scored[1].score} %)` : '—',
+    basis,
+  };
+}
+
+/* ================= Testbeispiele (klein, kein Hauptweg) ================= */
+
+interface CaseDef {
+  id: number; label: string; raw: string;
+  similarActive?: boolean; foil?: boolean; senderSeparated?: boolean;
+}
+const TEST_CASES: CaseDef[] = [
+  { id: 1, label: 'Standard', raw: 'Musterstr. 22, 1234 Teststadt' },
+  { id: 2, label: 'PLZ zuerst', raw: '1234 Teststadt, Musterstraße 22' },
+  { id: 3, label: 'Schreibfehler', raw: '1234 Teststadt, Mussterstrasse 22' },
+  { id: 4, label: 'DE vor PLZ', raw: 'DE 1234 Teststadt, Mussterstrasse 22' },
+  { id: 5, label: 'Alias · 15 a', raw: 'Herr Max Muster, Alte Musterallee 15 a, D-1234 Teststadt' },
+  { id: 6, label: 'Ähnliche Straße', raw: 'Mussterstrasse 22, 1234 Teststadt', similarActive: true },
+  { id: 7, label: 'Falsche PLZ', raw: '1243 Teststadt, Musterstr. 22' },
+  { id: 8, label: 'Hausnr. unbekannt', raw: 'Musterstr. 23, 1234 Teststadt' },
+  { id: 9, label: 'Absender + Empfänger', raw: 'Frau Anna Beispiel, Musterstraße 15/2, 1234 Teststadt', senderSeparated: true },
+  { id: 10, label: 'Folienreflexion', raw: 'Herr Max Muster, Musterstraße 15 d, 1234 Teststadt', foil: true },
+  { id: 11, label: 'Postfach / c/o', raw: 'Frau Anna Beispiel, c/o Muster GmbH, Postfach 123, 1234 Teststadt' },
+];
+
+const TAGS = ['Unschärfe', 'Folienreflexion', 'Stempel', 'Absender', 'Fenster', 'Handschrift', 'Schreibfehler', 'Alias'];
+
+/* ================= Lokale Speicherung (Git-Version) ================= */
+
+interface Rec { id: string; value: Record<string, unknown>; created_at: string; updated_at: string }
+
+const LS_PREFIX = 'ocr-videocodierung:';
+function readCollection(collection: string): Rec[] {
+  try { return JSON.parse(localStorage.getItem(LS_PREFIX + collection) ?? '[]') as Rec[]; }
+  catch { return []; }
+}
+function writeCollection(collection: string, records: Rec[]) {
+  localStorage.setItem(LS_PREFIX + collection, JSON.stringify(records));
+}
+async function api(action: string, args: Record<string, unknown>): Promise<unknown> {
+  const collection = String(args.collection ?? 'items');
+  const records = readCollection(collection);
+  if (action === 'records.list') return { records };
+  if (action === 'records.create') {
+    const now = new Date().toISOString();
+    const rec: Rec = {
+      id: String(args.idempotency_key ?? `r-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`),
+      value: (args.value ?? {}) as Record<string, unknown>,
+      created_at: now,
+      updated_at: now,
+    };
+    if (!records.some((r) => r.id === rec.id)) {
+      records.push(rec);
+      writeCollection(collection, records);
+    }
+    return rec;
+  }
+  if (action === 'records.delete') {
+    writeCollection(collection, records.filter((r) => r.id !== String(args.id)));
+    return { deleted: true };
+  }
+  throw new Error(`Unbekannte Speicheraktion: ${action}`);
+}
+async function listRecords(collection: string): Promise<Rec[]> {
+  const data = await api("records.list", { collection }) as { records: Rec[] };
+  return data.records ?? [];
+}
+async function createRecord(collection: string, value: Record<string, unknown>, key: string): Promise<Rec> {
+  return await api("records.create", { collection, value, idempotency_key: key }) as Rec;
+}
+const newKey = () => `k-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+/* ================= UI-Bausteine ================= */
+
+const STATUS_STYLE: Record<Status, { bg: string; fg: string; bar: string; icon: typeof CheckCircle2 }> = {
+  AUTO: { bg: 'var(--green-bg)', fg: 'var(--green)', bar: 'var(--green)', icon: CheckCircle2 },
+  VORSCHLAG: { bg: 'var(--amber-bg)', fg: 'var(--amber)', bar: 'var(--amber-solid)', icon: AlertTriangle },
+  UNKLAR: { bg: 'var(--red-bg)', fg: 'var(--red)', bar: 'var(--red)', icon: XCircle },
+};
+
+function Chips({ options, value, onChange, label }: {
+  options: { v: string; label: string }[]; value: string;
+  onChange: (v: string) => void; label: string;
+}) {
+  return (
+    <div className="flex flex-wrap gap-2" role="group" aria-label={label}>
+      {options.map((o) => {
+        const active = value === o.v;
+        return (
+          <button
+            key={o.v} type="button" aria-pressed={active} onClick={() => onChange(o.v)}
+            className="min-h-[48px] rounded-xl border px-3.5 py-2 text-[14px] font-bold transition-colors"
+            style={active
+              ? { background: 'var(--blue)', color: '#fff', borderColor: 'var(--blue)' }
+              : { background: 'var(--surface)', color: 'var(--ink)', borderColor: 'var(--line)' }}
+          >
+            {o.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function TextField({ label, value, onChange, placeholder, mono }: {
+  label: string; value: string; onChange: (v: string) => void;
+  placeholder?: string; mono?: boolean;
+}) {
+  const id = `f-${label.replace(/[^a-z0-9]/gi, '')}`;
+  return (
+    <div className="min-w-0">
+      <label htmlFor={id} className="text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+        {label}
+      </label>
+      <input
+        id={id} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder}
+        className={`mt-1 min-h-[52px] w-full rounded-xl border px-3 py-2.5 text-[16px] outline-none focus:ring-2 ${mono ? 'font-mono2' : ''}`}
+        style={{ borderColor: 'var(--line)', background: 'var(--bg)', ['--tw-ring-color' as string]: 'var(--blue)' }}
+      />
+    </div>
+  );
+}
+
+function SectionTitle({ icon, children }: { icon: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <h2 className="flex items-center gap-2 text-[17px] font-extrabold tracking-tight" style={{ color: 'var(--blue-deep)' }}>
+      {icon}{children}
+    </h2>
+  );
+}
+
+interface Corrected {
+  name: string; co: string; strasse: string; hausnr: string; zusatz: string;
+  postfach: string; plz: string; ort: string; land: string;
+}
+const EMPTY_CORRECTED: Corrected = {
+  name: '', co: '', strasse: '', hausnr: '', zusatz: '', postfach: '', plz: '', ort: '', land: '',
+};
+function correctedFrom(result: ParseResult): Corrected {
+  const get = (k: string) => {
+    const v = result.fields.find((f) => f.key === k)?.value ?? '';
+    return v === '—' || v.startsWith('—') ? '' : v.replace(/\s*→.*\?$/, '');
+  };
+  return {
+    name: get('name'), co: get('co'), strasse: get('strasse'), hausnr: get('hausnr'),
+    zusatz: get('zusatz'), postfach: get('postfach'), plz: get('plz'), ort: get('ort'), land: get('land'),
+  };
+}
+
+function download(filename: string, content: string, type: string) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+const csvCell = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+
+
+/* ================= Foto, Zuschnitt und OCR (Git-Version) ================= */
+
+interface OcrWord { text: string; confidence: number; bbox?: { x0: number; y0: number; x1: number; y1: number } }
+
+function cropFractions(position: string) {
+  if (position === 'mitte-rechts') return { x: 0.34, y: 0.28, w: 0.64, h: 0.50 };
+  if (position === 'unten-links') return { x: 0.02, y: 0.42, w: 0.64, h: 0.55 };
+  if (position === 'mitte') return { x: 0.18, y: 0.28, w: 0.68, h: 0.55 };
+  return { x: 0.34, y: 0.42, w: 0.64, h: 0.55 }; // unten-rechts
+}
+
+async function loadHtmlImage(file: File): Promise<HTMLImageElement> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return img;
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
+async function makeCrop(file: File, position: string): Promise<{ blob: Blob; dataUrl: string; thumbDataUrl: string; width: number; height: number }> {
+  const img = await loadHtmlImage(file);
+  const f = cropFractions(position);
+  const sx = Math.round(img.naturalWidth * f.x);
+  const sy = Math.round(img.naturalHeight * f.y);
+  const sw = Math.round(img.naturalWidth * f.w);
+  const sh = Math.round(img.naturalHeight * f.h);
+  const scale = Math.min(2.5, Math.max(1, 1600 / Math.max(1, sw)));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(sw * scale);
+  canvas.height = Math.round(sh * scale);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas nicht verfügbar.');
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  for (let i = 0; i < pixels.data.length; i += 4) {
+    const gray = 0.299 * pixels.data[i] + 0.587 * pixels.data[i + 1] + 0.114 * pixels.data[i + 2];
+    const contrast = Math.max(0, Math.min(255, (gray - 128) * 1.35 + 128));
+    pixels.data[i] = contrast;
+    pixels.data[i + 1] = contrast;
+    pixels.data[i + 2] = contrast;
+  }
+  ctx.putImageData(pixels, 0, 0);
+  const blob = await new Promise<Blob>((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Zuschnitt konnte nicht erzeugt werden.'))), 'image/png'));
+
+  const thumb = document.createElement('canvas');
+  const tScale = Math.min(1, 1000 / Math.max(img.naturalWidth, img.naturalHeight));
+  thumb.width = Math.round(img.naturalWidth * tScale);
+  thumb.height = Math.round(img.naturalHeight * tScale);
+  const tctx = thumb.getContext('2d');
+  if (tctx) tctx.drawImage(img, 0, 0, thumb.width, thumb.height);
+
+  return {
+    blob,
+    dataUrl: canvas.toDataURL('image/png'),
+    thumbDataUrl: thumb.toDataURL('image/jpeg', 0.72),
+    width: img.naturalWidth,
+    height: img.naturalHeight,
+  };
+}
+
+/* ================= App ================= */
+
+type Tab = 'erfassen' | 'ergebnis' | 'faelle' | 'tests';
+
+export default function App() {
+  const [tab, setTab] = useState<Tab>('erfassen');
+
+  // Erfassung
+  const [rawText, setRawText] = useState('');
+  const [engine, setEngine] = useState<'manuell' | 'tesseract' | 'trocr'>('manuell');
+  const [engineMsg, setEngineMsg] = useState<string | null>(null);
+  const [photoFile, setPhotoFile] = useState<File | null>(null);
+  const [photoUrl, setPhotoUrl] = useState('');
+  const [photoThumb, setPhotoThumb] = useState('');
+  const [ocrWords, setOcrWords] = useState<OcrWord[]>([]);
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [ocrStatus, setOcrStatus] = useState('');
+  const [testOpts, setTestOpts] = useState<ParseOpts>({});
+  const [widthMm, setWidthMm] = useState('');
+  const [heightMm, setHeightMm] = useState('');
+  const [ratioPreset, setRatioPreset] = useState('');
+  const [orientation, setOrientation] = useState('quer');
+  const [position, setPosition] = useState('unten-rechts');
+  const [windowEnv, setWindowEnv] = useState('unsicher');
+  const [confirmedFormat, setConfirmedFormat] = useState('unbekannt');
+  const [formatTouched, setFormatTouched] = useState(false);
+  const [tags, setTags] = useState<string[]>([]);
+
+  // Ergebnis / Korrektur
+  const [corrected, setCorrected] = useState<Corrected>(EMPTY_CORRECTED);
+  const [decision, setDecision] = useState('unklar');
+  const [note, setNote] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saveMsg, setSaveMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const saveKey = useRef<string>(newKey());
+
+  // Fälle + Verzeichnis (gespeichert)
+  const [cases, setCases] = useState<Rec[]>([]);
+  const [casesError, setCasesError] = useState<string | null>(null);
+  const [casesLoading, setCasesLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('alle');
+  const [openCase, setOpenCase] = useState<Rec | null>(null);
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [dirRecords, setDirRecords] = useState<Rec[]>([]);
+  const [csvText, setCsvText] = useState('');
+  const [importResult, setImportResult] = useState<string | null>(null);
+
+  const [activeTest, setActiveTest] = useState<CaseDef>(TEST_CASES[0]);
+
+  const reloadCases = async () => {
+    const recs = await listRecords('faelle');
+    setCases(recs);
+    setCasesError(null);
+  };
+  const reloadDirectory = async () => {
+    const recs = await listRecords('verzeichnis');
+    setDirRecords(recs);
+  };
+  useEffect(() => {
+    (async () => {
+      try { await reloadCases(); }
+      catch (e) { setCasesError(e instanceof Error ? e.message : String(e)); }
+      finally { setCasesLoading(false); }
+      try { await reloadDirectory(); } catch { /* Verzeichnis bleibt Startbestand */ }
+    })();
+  }, []);
+
+  const { directory, aliases } = useMemo(() => {
+    const dir: DirEntry[] = BASE_DIRECTORY.map((e) => ({ ...e, houses: [...e.houses] }));
+    const al: Alias[] = [...BASE_ALIASES];
+    for (const r of dirRecords) {
+      const v = r.value as { kind?: string; plz?: string; ort?: string; strasse?: string; houses?: string[]; alias?: string; canonical?: string };
+      if (v.kind === 'alias' && v.alias && v.canonical) {
+        al.push({ phrase: foldPhrase(v.alias), target: v.canonical, plz: v.plz });
+      } else if (v.strasse) {
+        const existing = dir.find((e) => e.plz === v.plz && foldPhrase(e.strasse).join(' ') === foldPhrase(v.strasse!).join(' '));
+        if (existing) {
+          for (const h of v.houses ?? []) if (!existing.houses.includes(h)) existing.houses.push(h);
+        } else {
+          dir.push({ plz: v.plz ?? '', ort: v.ort ?? '', strasse: v.strasse, houses: v.houses ?? [] });
+        }
+      }
+    }
+    return { directory: dir, aliases: al };
+  }, [dirRecords]);
+
+  const result = useMemo(
+    () => parseAddress(rawText, testOpts, directory, aliases),
+    [rawText, testOpts, directory, aliases],
+  );
+  const testResult = useMemo(
+    () => parseAddress(activeTest.raw, activeTest, directory, aliases),
+    [activeTest, directory, aliases],
+  );
+
+  const estimate = useMemo(() => estimateFormat(
+    widthMm ? Number(widthMm) : null,
+    heightMm ? Number(heightMm) : null,
+    ratioPreset ? Number(ratioPreset) : null,
+    windowEnv, position,
+  ), [widthMm, heightMm, ratioPreset, windowEnv, position]);
+
+  useEffect(() => {
+    if (!formatTouched) setConfirmedFormat(estimate.name);
+  }, [estimate.name, formatTouched]);
+
+  const derivedOrientation = widthMm && heightMm
+    ? (Number(widthMm) > Number(heightMm) ? 'quer' : Number(widthMm) < Number(heightMm) ? 'hoch' : 'quadratisch')
+    : orientation;
+
+  const analyzeText = (text: string) => {
+    setCorrected(correctedFrom(parseAddress(text, testOpts, directory, aliases)));
+    setSaveMsg(null);
+    saveKey.current = newKey();
+    setTab('ergebnis');
+  };
+  const analyze = () => analyzeText(rawText);
+
+  const onPhoto = async (file: File | null) => {
+    if (!file) return;
+    setPhotoFile(file);
+    setPhotoUrl(URL.createObjectURL(file));
+    setOcrWords([]);
+    setEngineMsg(null);
+    try {
+      const crop = await makeCrop(file, position);
+      setPhotoThumb(crop.thumbDataUrl);
+      const aspect = crop.width / Math.max(1, crop.height);
+      setRatioPreset(aspect.toFixed(3));
+      setOrientation(aspect > 1.08 ? 'quer' : aspect < 0.92 ? 'hoch' : 'quadratisch');
+      setWidthMm('');
+      setHeightMm('');
+      setFormatTouched(false);
+      if (engine === 'manuell') setEngine('tesseract');
+      setOcrStatus(`Foto geladen: ${crop.width}×${crop.height}, Seitenverhältnis ${aspect.toFixed(2)}:1. Jetzt OCR versuchen.`);
+    } catch (e) {
+      setEngineMsg(`Foto konnte nicht gelesen werden: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const tryEngine = async () => {
+    if (engine === 'manuell') {
+      setEngineMsg(null);
+      analyze();
+      return;
+    }
+    if (!photoFile) {
+      setEngineMsg('Erst Brief fotografieren oder Foto wählen, dann OCR versuchen.');
+      return;
+    }
+    setOcrBusy(true);
+    setEngineMsg(null);
+    try {
+      const crop = await makeCrop(photoFile, position);
+      setPhotoThumb(crop.thumbDataUrl);
+      let text = '';
+      let foundWords: OcrWord[] = [];
+      if (engine === 'tesseract') {
+        setOcrStatus('Tesseract.js lädt Sprachdaten deu+eng …');
+        const Tesseract = await import('tesseract.js');
+        const worker = await Tesseract.createWorker('deu+eng', 1, {
+          logger: (m: { status?: string; progress?: number }) => {
+            if (m.status) setOcrStatus(`${m.status} ${Math.round((m.progress ?? 0) * 100)} %`);
+          },
+        });
+        try {
+          const recognized = await worker.recognize(crop.blob);
+          text = recognized.data.text ?? '';
+          foundWords = (recognized.data.words ?? []).map((w: { text: string; confidence: number; bbox?: OcrWord['bbox'] }) => ({
+            text: w.text, confidence: Math.round(w.confidence), bbox: w.bbox,
+          }));
+        } finally {
+          await worker.terminate();
+        }
+      } else {
+        setOcrStatus('TrOCR-Handschriftmodell lädt, erster Lauf kann dauern …');
+        const transformers = await import('@huggingface/transformers');
+        const recognizer = await transformers.pipeline('image-to-text', 'Xenova/trocr-base-handwritten');
+        const output = await recognizer(crop.dataUrl) as Array<{ generated_text?: string }> | { generated_text?: string };
+        text = Array.isArray(output) ? (output[0]?.generated_text ?? '') : (output.generated_text ?? '');
+      }
+      const clean = text.trim();
+      setOcrWords(foundWords);
+      setRawText(clean);
+      setTestOpts({});
+      setOcrStatus(clean ? 'OCR fertig. Rohtext prüfen, dann Parser-Ergebnis korrigieren.' : 'OCR hat keinen Text gefunden. Näher fotografieren, Lage ändern oder andere Engine versuchen.');
+      if (clean) analyzeText(clean);
+    } catch (e) {
+      setEngineMsg(`OCR fehlgeschlagen: ${e instanceof Error ? e.message : String(e)} Internet für Modelldaten prüfen oder Text manuell eintragen.`);
+    } finally {
+      setOcrBusy(false);
+    }
+  };
+
+  const toggleTag = (t: string) =>
+    setTags((prev) => (prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t]));
+
+  const saveCase = async () => {
+    if (!rawText.trim() && !corrected.strasse && !corrected.plz) {
+      setSaveMsg({ ok: false, text: 'Nichts zu speichern: erst Adresstext erfassen oder Korrektur ausfüllen.' });
+      return;
+    }
+    if (rawText.length > 6000) {
+      setSaveMsg({ ok: false, text: 'OCR-Text zu lang zum Speichern (max. 6000 Zeichen). Bitte kürzen.' });
+      return;
+    }
+    setSaving(true);
+    setSaveMsg(null);
+    const value: Record<string, unknown> = {
+      zeit: new Date().toISOString(),
+      formatGeschaetzt: estimate.name,
+      formatProzent: estimate.percent,
+      formatBestaetigt: confirmedFormat,
+      ausrichtung: derivedOrientation,
+      fensterbrief: windowEnv,
+      adressblockLage: position,
+      engine,
+      ocrRohtext: rawText,
+      wortKonfidenzen: ocrWords,
+      parserStatus: result.overall,
+      parserProzent: result.overallPercent,
+      parserGrund: result.reason,
+      fehlerklassen: result.errorClasses,
+      parserFelder: result.fields.map((f) => ({
+        feld: f.label, wert: f.value, prozent: f.percent, status: f.status, notiz: f.note,
+      })),
+      korrigiert: corrected,
+      entscheidung: decision,
+      stoerungen: tags,
+      notiz: note,
+      bildGespeichert: Boolean(photoThumb),
+      bildDataUrl: photoThumb || undefined,
+    };
+    try {
+      await createRecord('faelle', value, saveKey.current);
+      saveKey.current = newKey();
+      await reloadCases();
+      setSaveMsg({ ok: true, text: 'Fall gespeichert. Er steht jetzt unter „Gesammelte Fälle“.' });
+    } catch (e) {
+      setSaveMsg({
+        ok: false,
+        text: `Nicht gespeichert: ${e instanceof Error ? e.message : String(e)} Eingaben bleiben stehen – erneut versuchen.`,
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deleteCase = async (rec: Rec) => {
+    setBusy(true);
+    try {
+      await api("records.delete", { collection: 'faelle', id: rec.id });
+      if (openCase?.id === rec.id) setOpenCase(null);
+      await reloadCases();
+    } catch (e) {
+      setCasesError(e instanceof Error ? e.message : String(e));
+    } finally { setBusy(false); }
+  };
+
+  const deleteAll = async () => {
+    setBusy(true);
+    let deleted = 0;
+    let error: string | null = null;
+    try {
+      for (const rec of cases) {
+        await api("records.delete", { collection: 'faelle', id: rec.id });
+        deleted += 1;
+      }
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+    try { await reloadCases(); } catch { /* Fehler unten anzeigen */ }
+    setConfirmDeleteAll(false);
+    setOpenCase(null);
+    setCasesError(error ? `${deleted} gelöscht, Rest nicht: ${error}` : null);
+    setBusy(false);
+  };
+
+  const filteredCases = cases.filter((c) => {
+    const v = c.value as { parserStatus?: string };
+    if (statusFilter !== 'alle' && v.parserStatus !== statusFilter) return false;
+    if (!search.trim()) return true;
+    return JSON.stringify(c.value).toLowerCase().includes(search.trim().toLowerCase());
+  });
+
+  const exportJson = () => {
+    download('ocr-faelle.json', JSON.stringify(
+      cases.map((c) => ({ id: c.id, ...c.value })), null, 2,
+    ), 'application/json');
+  };
+  const exportCsv = () => {
+    const head = ['id', 'zeit', 'formatGeschaetzt', 'formatProzent', 'formatBestaetigt', 'ausrichtung',
+      'fensterbrief', 'adressblockLage', 'engine', 'ocrRohtext', 'parserStatus', 'parserProzent',
+      'parserGrund', 'fehlerklassen', 'name', 'co', 'strasse', 'hausnr', 'zusatz', 'postfach',
+      'plz', 'ort', 'land', 'entscheidung', 'stoerungen', 'notiz'];
+    const rows = cases.map((c) => {
+      const v = c.value as Record<string, unknown>;
+      const k = (v.korrigiert ?? {}) as Record<string, unknown>;
+      const vals: Record<string, unknown> = {
+        ...v, id: c.id,
+        fehlerklassen: Array.isArray(v.fehlerklassen) ? v.fehlerklassen.join('|') : '',
+        stoerungen: Array.isArray(v.stoerungen) ? v.stoerungen.join('|') : '',
+        name: k.name, co: k.co, strasse: k.strasse, hausnr: k.hausnr, zusatz: k.zusatz,
+        postfach: k.postfach, plz: k.plz, ort: k.ort, land: k.land,
+      };
+      return head.map((h) => csvCell(vals[h])).join(';');
+    });
+    download('ocr-faelle.csv', [head.join(';'), ...rows].join('\n'), 'text/csv;charset=utf-8');
+  };
+
+  const importCsv = async () => {
+    const lines = csvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const rows: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    let invalid = 0;
+    for (const line of lines) {
+      const parts = line.split(';').map((p) => p.trim());
+      if (parts.length < 4 || !parts[0]) { invalid += 1; continue; }
+      let value: Record<string, unknown>;
+      if (parts[1].toLowerCase().includes('alias')) {
+        if (!parts[2] || !parts[3]) { invalid += 1; continue; }
+        value = { kind: 'alias', plz: parts[0], alias: parts[2], canonical: parts[3] };
+      } else {
+        if (!parts[2]) { invalid += 1; continue; }
+        value = {
+          kind: 'strasse', plz: parts[0], ort: parts[1], strasse: parts[2],
+          houses: parts[3] ? parts[3].split(',').map((h) => h.trim().toLowerCase()).filter(Boolean) : [],
+        };
+      }
+      const key = JSON.stringify(value);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(value);
+    }
+    if (rows.length === 0) {
+      setImportResult(`Keine gültige Zeile gefunden (${invalid} ungültig). Format prüfen.`);
+      return;
+    }
+    const keys = rows.map(() => newKey());
+    setBusy(true);
+    let saved = 0;
+    let error: string | null = null;
+    try {
+      for (let i = 0; i < rows.length; i++) {
+        await createRecord('verzeichnis', rows[i], keys[i]);
+        saved += 1;
+      }
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+    let reloadError: string | null = null;
+    try { await reloadDirectory(); }
+    catch (e) { reloadError = e instanceof Error ? e.message : String(e); }
+    setImportResult(
+      `${saved} Zeilen importiert, ${rows.length - saved} nicht importiert`
+      + (invalid ? `, ${invalid} ungültige Zeilen übersprungen` : '')
+      + (error ? `. Fehler: ${error}` : '.')
+      + (reloadError ? ` Neuladen fehlgeschlagen: ${reloadError}` : ''),
+    );
+    if (!error) setCsvText('');
+    setBusy(false);
+  };
+
+  const words = rawText.split(/\s+/).filter(Boolean);
+  const knownWords = useMemo(() => {
+    const s = new Set<string>();
+    for (const e of directory) {
+      foldPhrase(e.strasse).forEach((t) => s.add(t));
+      s.add(foldToken(e.ort)); s.add(e.plz);
+    }
+    aliases.forEach((a) => a.phrase.forEach((t) => s.add(t)));
+    return s;
+  }, [directory, aliases]);
+
+  const st = STATUS_STYLE[result.overall];
+  const StatusIcon = st.icon;
+  const TABS: { id: Tab; label: string; icon: React.ReactNode }[] = [
+    { id: 'erfassen', label: 'Erfassen', icon: <Camera size={17} aria-hidden /> },
+    { id: 'ergebnis', label: 'Ergebnis/Korrektur', icon: <PenLine size={17} aria-hidden /> },
+    { id: 'faelle', label: `Fälle (${cases.length})`, icon: <ClipboardList size={17} aria-hidden /> },
+    { id: 'tests', label: 'Testbeispiele', icon: <FlaskConical size={17} aria-hidden /> },
+  ];
+  const h1 = tab === 'erfassen' ? 'Brief erfassen'
+    : tab === 'ergebnis' ? 'Ergebnis und Korrektur'
+    : tab === 'faelle' ? 'Gesammelte Fälle' : 'Testbeispiele und Verzeichnis';
+
+  return (
+    <div
+      data-safe-area-inset-root
+      className="min-h-screen overflow-x-clip"
+      style={{ boxSizing: 'border-box', paddingTop: 'var(--safe-area-inset-top)', background: 'var(--bg)' }}
+    >
+      <header
+        data-safe-area-sticky-top
+        className="sticky z-40 text-white shadow-md"
+        style={{ top: 'var(--safe-area-inset-top)', background: 'linear-gradient(90deg, var(--blue-deep), var(--blue))' }}
+      >
+        <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5">
+          <span className="flex items-center gap-2 text-[15px] font-extrabold tracking-tight">
+            <ScanLine size={20} aria-hidden /> OCR Videocodierung Erfassung
+          </span>
+          <span className="ml-auto rounded-full bg-white/15 px-2 py-1 text-[11px] font-semibold">
+            Handy zuerst · große Touch-Flächen
+          </span>
+        </div>
+        <nav className="mx-auto flex max-w-5xl gap-1 px-2 pb-2" aria-label="Bereiche">
+          {TABS.map((t) => (
+            <button
+              key={t.id} type="button" onClick={() => setTab(t.id)} aria-pressed={tab === t.id}
+              className="flex min-h-[52px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-[12px] font-bold leading-tight transition-colors sm:flex-row sm:gap-1.5 sm:text-[14px]"
+              style={tab === t.id
+                ? { background: '#fff', color: 'var(--blue-deep)' }
+                : { background: 'rgba(255,255,255,.14)', color: '#fff' }}
+            >
+              {t.icon}<span className="[overflow-wrap:anywhere]">{t.label}</span>
+            </button>
+          ))}
+        </nav>
+      </header>
+
+      <main className="mx-auto max-w-5xl px-3 pb-12 pt-4 sm:px-4">
+        <h1 className="text-[clamp(24px,6vw,34px)] font-extrabold leading-tight tracking-tight" style={{ color: 'var(--blue-deep)' }}>
+          {h1}
+        </h1>
+
+        {tab === 'erfassen' && (
+          <div className="mt-3 space-y-4">
+            <section className="rounded-2xl border p-4" style={{ background: 'var(--amber-bg)', borderColor: 'var(--amber-solid)' }} aria-label="Kamera und OCR-Status">
+              <SectionTitle icon={<Camera size={20} aria-hidden />}>Foto und OCR-Engine</SectionTitle>
+              <p className="mt-2 text-[15px] leading-snug">
+                Brief gerade von oben fotografieren. Die App schätzt das Format aus dem
+                Seitenverhältnis, schneidet den Empfängerbereich zu und versucht die Adresse
+                wirklich zu lesen. <strong>Grün</strong> ist Lesebereich, <strong>Rot</strong> ist Störbereich.
+              </p>
+              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                <label className="flex min-h-[56px] cursor-pointer items-center justify-center gap-2 rounded-2xl px-4 text-center text-[16px] font-extrabold text-white shadow-md" style={{ background: 'linear-gradient(90deg, var(--blue-dark), var(--blue))' }}>
+                  <Camera size={20} aria-hidden /> Brief fotografieren
+                  <input className="sr-only" type="file" accept="image/*" capture="environment" onChange={(e) => void onPhoto(e.target.files?.[0] ?? null)} />
+                </label>
+                <label className="flex min-h-[56px] cursor-pointer items-center justify-center gap-2 rounded-2xl border px-4 text-center text-[16px] font-extrabold" style={{ borderColor: 'var(--blue)', color: 'var(--blue-dark)', background: '#fff' }}>
+                  <FileText size={20} aria-hidden /> Foto wählen
+                  <input className="sr-only" type="file" accept="image/*" onChange={(e) => void onPhoto(e.target.files?.[0] ?? null)} />
+                </label>
+              </div>
+              {photoUrl && (
+                <div className="relative mt-3 overflow-hidden rounded-2xl border bg-white" style={{ borderColor: 'var(--line)' }}>
+                  <img src={photoUrl} alt="Fotografierter Brief" className="block max-h-[420px] w-full object-contain" />
+                  <div className="pointer-events-none absolute border-4" style={{ left: '2%', top: '3%', width: '34%', height: '24%', borderColor: 'var(--red)', background: 'rgba(207,31,31,.10)' }}>
+                    <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--red)' }}>Absender / Störung</span>
+                  </div>
+                  <div className="pointer-events-none absolute border-4" style={{
+                    left: `${cropFractions(position).x * 100}%`, top: `${cropFractions(position).y * 100}%`,
+                    width: `${cropFractions(position).w * 100}%`, height: `${cropFractions(position).h * 100}%`,
+                    borderColor: 'var(--green)', background: 'rgba(10,125,66,.08)',
+                  }}>
+                    <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--green)' }}>Empfänger lesen</span>
+                  </div>
+                </div>
+              )}
+              {ocrStatus && <p className="mt-2 rounded-xl bg-white/80 p-3 text-[14px] font-semibold" role="status">{ocrStatus}</p>}
+              {ocrWords.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1.5" aria-label="OCR-Wörter mit Konfidenz">
+                  {ocrWords.map((w, i) => (
+                    <span key={`${w.text}-${i}`} className="rounded-lg px-2 py-1 text-[13px] font-bold" style={{
+                      background: w.confidence >= 75 ? 'var(--green-bg)' : w.confidence >= 45 ? 'var(--amber-bg)' : 'var(--red-bg)',
+                      color: w.confidence >= 75 ? 'var(--green)' : w.confidence >= 45 ? 'var(--amber)' : 'var(--red)',
+                    }}>{w.text} {w.confidence}%</span>
+                  ))}
+                </div>
+              )}
+              <div className="mt-3">
+                <Chips
+                  label="OCR-Engine"
+                  value={engine}
+                  onChange={(v) => { setEngine(v as typeof engine); setEngineMsg(null); }}
+                  options={[
+                    { v: 'manuell', label: 'Manuell / eingefügt' },
+                    { v: 'tesseract', label: 'Tesseract deu+eng' },
+                    { v: 'trocr', label: 'TrOCR Handschrift (experimentell)' },
+                  ]}
+                />
+              </div>
+              <button
+                type="button" disabled={ocrBusy} onClick={() => void tryEngine()}
+                className="mt-3 flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl text-[16px] font-extrabold text-white shadow-md"
+                style={{ background: 'linear-gradient(90deg, var(--blue-dark), var(--blue))' }}
+              >
+                <ScanLine size={20} aria-hidden />
+                {ocrBusy ? 'OCR läuft …' : engine === 'manuell' ? 'Text analysieren' : 'Adresse lesen'}
+              </button>
+              {engineMsg && (
+                <p className="fade-up mt-3 flex items-start gap-2 rounded-xl bg-white/80 p-3 text-[14px] font-semibold leading-snug" role="alert">
+                  <AlertTriangle size={18} className="mt-px shrink-0" style={{ color: 'var(--red)' }} aria-hidden />
+                  {engineMsg}
+                </p>
+              )}
+            </section>
+
+            <section className="rounded-2xl border bg-white p-4" style={{ borderColor: 'var(--line)' }} aria-label="Briefformat">
+              <SectionTitle icon={<Mail size={20} aria-hidden />}>Briefformat erkennen</SectionTitle>
+              <div className="mt-3 grid grid-cols-2 gap-3">
+                <TextField label="Breite mm (gemessen)" value={widthMm} onChange={setWidthMm} placeholder="z. B. 220" mono />
+                <TextField label="Höhe mm (gemessen)" value={heightMm} onChange={setHeightMm} placeholder="z. B. 110" mono />
+              </div>
+              <p className="mt-3 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                Oder Seitenverhältnis schätzen
+              </p>
+              <div className="mt-1.5">
+                <Chips
+                  label="Seitenverhältnis"
+                  value={ratioPreset}
+                  onChange={setRatioPreset}
+                  options={[
+                    { v: '', label: 'weiß nicht' },
+                    { v: '2', label: 'ca. 2:1 lang' },
+                    { v: '1.42', label: 'ca. 1,4:1' },
+                    { v: '1', label: 'ca. 1:1' },
+                  ]}
+                />
+              </div>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                <div>
+                  <p className="text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>Ausrichtung</p>
+                  <div className="mt-1.5">
+                    <Chips label="Ausrichtung" value={derivedOrientation} onChange={setOrientation}
+                      options={[{ v: 'quer', label: 'Quer' }, { v: 'hoch', label: 'Hoch' }, { v: 'quadratisch', label: 'Quadratisch' }]} />
+                  </div>
+                </div>
+                <div>
+                  <p className="text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>Fensterbrief?</p>
+                  <div className="mt-1.5">
+                    <Chips label="Fensterbrief" value={windowEnv} onChange={setWindowEnv}
+                      options={[{ v: 'ja', label: 'Ja' }, { v: 'nein', label: 'Nein' }, { v: 'unsicher', label: 'Unsicher' }]} />
+                  </div>
+                </div>
+              </div>
+              <p className="mt-3 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                Lage Empfängeradresse <span style={{ color: 'var(--green)' }}>(grün = Lesebereich)</span>
+              </p>
+              <div className="mt-1.5">
+                <Chips label="Lage Empfängeradresse" value={position} onChange={setPosition}
+                  options={[
+                    { v: 'unten-rechts', label: 'Unten rechts' },
+                    { v: 'mitte-rechts', label: 'Mitte rechts / Fenster' },
+                    { v: 'unten-links', label: 'Unten links' },
+                    { v: 'mitte', label: 'Mitte' },
+                  ]} />
+              </div>
+              <p className="mt-2 text-[13px]" style={{ color: 'var(--muted)' }}>
+                <span className="font-bold" style={{ color: 'var(--red)' }}>Rot = Störbereich:</span>{' '}
+                Absender oben links, Stempel, Briefmarke, Barcode – unten als Störungs-Tags markieren.
+              </p>
+
+              <div className="mt-3 rounded-xl p-3" style={{ background: 'var(--blue-soft)' }} role="status">
+                <div className="flex flex-wrap items-baseline gap-x-3">
+                  <span className="text-[13px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>Geschätzt</span>
+                  <span className="text-[28px] font-extrabold leading-none" style={{ color: 'var(--blue-deep)' }}>{estimate.name}</span>
+                  <span className="font-mono2 text-[20px] font-bold" style={{ color: 'var(--blue-deep)' }}>{estimate.percent} %</span>
+                  <span className="text-[13px] font-semibold" style={{ color: 'var(--muted)' }}>2. Kandidat: {estimate.second}</span>
+                </div>
+                <p className="mt-1.5 text-[13px] leading-snug">{estimate.basis}</p>
+                <p className="mt-1 flex items-start gap-1.5 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                  <Info size={14} className="mt-px shrink-0" aria-hidden />
+                  Ein Foto allein kennt keine absolute Größe – ohne Maß ist das Format nur eine
+                  Schätzung aus Verhältnis und Layout. Gespeichert wird das bestätigte Format.
+                </p>
+              </div>
+              <p className="mt-3 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                Bestätigtes Format (manuell korrigierbar)
+              </p>
+              <div className="mt-1.5">
+                <Chips label="Bestätigtes Format" value={confirmedFormat}
+                  onChange={(v) => { setConfirmedFormat(v); setFormatTouched(true); }}
+                  options={FORMATS.map((f) => ({
+                    v: f.name,
+                    label: f.w ? `${f.name} ${f.w}×${f.h}` : f.name,
+                  }))} />
+              </div>
+            </section>
+
+            <section className="rounded-2xl border bg-white p-4" style={{ borderColor: 'var(--line)' }} aria-label="OCR-Rohtext">
+              <SectionTitle icon={<FileText size={20} aria-hidden />}>OCR-Rohtext / abgetippte Adresse</SectionTitle>
+              <label htmlFor="ocrtext" className="mt-2 block text-[13px] font-semibold" style={{ color: 'var(--muted)' }}>
+                Empfängeradresse, Reihenfolge egal – Parser normalisiert DE/D, Str., ß/ss und Umlaute.
+              </label>
+              <textarea
+                id="ocrtext" value={rawText} rows={4}
+                onChange={(e) => { setRawText(e.target.value); setTestOpts({}); }}
+                placeholder={'z. B.\nFrau Anna Beispiel\nMusterstr. 15/2\nD-1234 Teststadt'}
+                className="font-mono2 mt-2 w-full resize-y rounded-xl border px-3 py-3 text-[16px] leading-relaxed outline-none focus:ring-2"
+                style={{ borderColor: 'var(--line)', background: 'var(--bg)', ['--tw-ring-color' as string]: 'var(--blue)' }}
+              />
+              {words.length > 0 && (
+                <div className="mt-3">
+                  <p className="text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                    Wörter · keine OCR-Konfidenz (manuell) · grün = im Verzeichnis, gelb = unbekannt
+                  </p>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {words.map((w, i) => {
+                      const known = knownWords.has(foldToken(w)) || /^\d{1,3}([a-z]|\/\d+)?$/i.test(w);
+                      return (
+                        <span key={i} className="font-mono2 rounded-lg px-2 py-1 text-[13px] font-bold [overflow-wrap:anywhere]"
+                          style={known
+                            ? { background: 'var(--green-bg)', color: 'var(--green)' }
+                            : { background: 'var(--amber-bg)', color: 'var(--amber)' }}>
+                          {w} <span className="font-normal opacity-70">— %</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              <p className="mt-3 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                Störungen am Brief
+              </p>
+              <div className="mt-1.5 flex flex-wrap gap-2" role="group" aria-label="Störungs-Tags">
+                {TAGS.map((t) => {
+                  const active = tags.includes(t);
+                  return (
+                    <button key={t} type="button" aria-pressed={active} onClick={() => toggleTag(t)}
+                      className="min-h-[48px] rounded-xl border px-3.5 py-2 text-[14px] font-bold"
+                      style={active
+                        ? { background: 'var(--red)', color: '#fff', borderColor: 'var(--red)' }
+                        : { background: 'var(--surface)', color: 'var(--ink)', borderColor: 'var(--line)' }}>
+                      {t}
+                    </button>
+                  );
+                })}
+              </div>
+              <button type="button" onClick={analyze}
+                className="mt-4 flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl text-[16px] font-extrabold text-white shadow-md"
+                style={{ background: 'linear-gradient(90deg, var(--blue-dark), var(--blue))' }}>
+                <ScanLine size={20} aria-hidden /> Analysieren → Ergebnis/Korrektur
+              </button>
+            </section>
+          </div>
+        )}
+
+        {tab === 'ergebnis' && (
+          <div className="mt-3 space-y-4">
+            {!rawText.trim() ? (
+              <section className="rounded-2xl border border-dashed bg-white p-5 text-center" style={{ borderColor: 'var(--line)' }}>
+                <p className="text-[16px] font-bold">Noch kein Adresstext erfasst.</p>
+                <button type="button" onClick={() => setTab('erfassen')}
+                  className="mt-3 min-h-[52px] rounded-2xl px-5 text-[15px] font-extrabold text-white"
+                  style={{ background: 'var(--blue)' }}>
+                  Zu Erfassen
+                </button>
+              </section>
+            ) : (
+              <>
+                <section className="rounded-2xl border p-4" style={{ background: st.bg, borderColor: st.fg }} role="status" aria-label="Parser-Ergebnis">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <StatusIcon size={30} style={{ color: st.fg }} aria-hidden />
+                    <span className="text-[clamp(28px,7vw,38px)] font-extrabold leading-none" style={{ color: st.fg }}>{result.overall}</span>
+                    <span className="font-mono2 text-[clamp(20px,5vw,28px)] font-bold" style={{ color: st.fg }}>{result.overallPercent} %</span>
+                    <span className="text-[13px] font-semibold" style={{ color: 'var(--muted)' }}>
+                      Format {confirmedFormat} (geschätzt {estimate.name}, {estimate.percent} %) · Fensterbrief: {windowEnv}
+                    </span>
+                  </div>
+                  <p className="mt-2 text-[15px] font-semibold leading-snug [overflow-wrap:anywhere]">{result.reason}</p>
+                  {result.errorClasses.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {result.errorClasses.map((e) => (
+                        <span key={e} className="rounded-full bg-white/70 px-2 py-0.5 text-[11px] font-bold">{e}</span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                    <div className="rounded-xl bg-white/70 p-3">
+                      <div className="text-[11px] font-extrabold uppercase tracking-wide" style={{ color: 'var(--red)' }}>Rohtext</div>
+                      <p className="font-mono2 mt-1 whitespace-pre-wrap text-[13px] leading-relaxed [overflow-wrap:anywhere]">{rawText}</p>
+                    </div>
+                    <div className="rounded-xl bg-white/70 p-3">
+                      <div className="text-[11px] font-extrabold uppercase tracking-wide" style={{ color: 'var(--green)' }}>Normalisiert</div>
+                      <p className="font-mono2 mt-1 text-[13px] leading-relaxed [overflow-wrap:anywhere]">{result.normalized}</p>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="rounded-2xl border bg-white p-4" style={{ borderColor: 'var(--line)' }} aria-label="Zerlegte Adresse">
+                  <SectionTitle icon={<Layers size={20} aria-hidden />}>Zerlegte Adresse</SectionTitle>
+                  <div className="mt-2 border-l-4 pl-3" style={{ borderColor: 'var(--green)' }}>
+                    {result.blockLines.map((l, i) => (
+                      <div key={i} className="text-[clamp(19px,4.6vw,24px)] font-bold leading-snug [overflow-wrap:anywhere]" style={{ color: 'var(--blue-deep)' }}>{l}</div>
+                    ))}
+                  </div>
+                  {result.secondCandidate && (
+                    <p className="mt-2 text-[13px] font-semibold" style={{ color: 'var(--muted)' }}>
+                      2. Kandidat Straße: {result.secondCandidate}
+                    </p>
+                  )}
+                  <ul className="mt-3 divide-y" style={{ borderColor: 'var(--line)' }}>
+                    {result.fields.map((f) => {
+                      const fs = STATUS_STYLE[f.status];
+                      return (
+                        <li key={f.key} className="py-2.5">
+                          <div className="flex flex-wrap items-baseline gap-x-2">
+                            <span className="w-[118px] shrink-0 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>{f.label}</span>
+                            <span className="min-w-0 flex-1 text-[16px] font-bold [overflow-wrap:anywhere]">{f.value}</span>
+                            <span className="rounded-full px-2 py-0.5 text-[11px] font-extrabold" style={{ background: fs.bg, color: fs.fg }}>{f.status}</span>
+                            <span className="font-mono2 w-[52px] text-right text-[14px] font-bold">{f.percent !== null ? `${f.percent} %` : '—'}</span>
+                          </div>
+                          <div className="mt-1.5 h-2 overflow-hidden rounded-full sm:ml-[126px]" style={{ background: 'var(--blue-soft)' }}>
+                            {f.percent !== null && (
+                              <div className="bar-anim h-full rounded-full" style={{ width: `${f.percent}%`, background: fs.bar }} />
+                            )}
+                          </div>
+                          <p className="mt-1 text-[12px] leading-snug sm:ml-[126px]" style={{ color: 'var(--muted)' }}>{f.note}</p>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              </>
+            )}
+
+            <section className="rounded-2xl border bg-white p-4" style={{ borderColor: 'var(--line)' }} aria-label="Korrekturformular">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <SectionTitle icon={<PenLine size={20} aria-hidden />}>Korrektur – richtige Adresse</SectionTitle>
+                <button type="button" onClick={() => setCorrected(correctedFrom(result))}
+                  className="flex min-h-[48px] items-center gap-1.5 rounded-xl border px-3 text-[13px] font-bold"
+                  style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
+                  <RefreshCw size={15} aria-hidden /> Aus Parser übernehmen
+                </button>
+              </div>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                <TextField label="Name" value={corrected.name} onChange={(v) => setCorrected({ ...corrected, name: v })} />
+                <TextField label="Zusatzzeile c/o · z. Hd." value={corrected.co} onChange={(v) => setCorrected({ ...corrected, co: v })} />
+                <TextField label="Straße" value={corrected.strasse} onChange={(v) => setCorrected({ ...corrected, strasse: v })} />
+                <div className="grid grid-cols-2 gap-3">
+                  <TextField label="Hausnummer" value={corrected.hausnr} onChange={(v) => setCorrected({ ...corrected, hausnr: v })} />
+                  <TextField label="Zusatz" value={corrected.zusatz} onChange={(v) => setCorrected({ ...corrected, zusatz: v })} placeholder="a, /2 …" />
+                </div>
+                <TextField label="Postfach" value={corrected.postfach} onChange={(v) => setCorrected({ ...corrected, postfach: v })} />
+                <div className="grid grid-cols-2 gap-3">
+                  <TextField label="PLZ" value={corrected.plz} onChange={(v) => setCorrected({ ...corrected, plz: v })} mono />
+                  <TextField label="Ort" value={corrected.ort} onChange={(v) => setCorrected({ ...corrected, ort: v })} />
+                </div>
+                <TextField label="Land" value={corrected.land} onChange={(v) => setCorrected({ ...corrected, land: v })} placeholder="Deutschland" />
+              </div>
+
+              <p className="mt-4 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                Menschliche Entscheidung: Parser-Ergebnis …
+              </p>
+              <div className="mt-1.5">
+                <Chips label="Entscheidung" value={decision} onChange={setDecision}
+                  options={[
+                    { v: 'richtig', label: 'Richtig' },
+                    { v: 'falsch', label: 'Falsch' },
+                    { v: 'unklar', label: 'Unklar' },
+                  ]} />
+              </div>
+              <p className="mt-3 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>Störungen</p>
+              <div className="mt-1.5 flex flex-wrap gap-2" role="group" aria-label="Störungs-Tags Korrektur">
+                {TAGS.map((t) => {
+                  const active = tags.includes(t);
+                  return (
+                    <button key={t} type="button" aria-pressed={active} onClick={() => toggleTag(t)}
+                      className="min-h-[48px] rounded-xl border px-3.5 py-2 text-[14px] font-bold"
+                      style={active
+                        ? { background: 'var(--red)', color: '#fff', borderColor: 'var(--red)' }
+                        : { background: 'var(--surface)', color: 'var(--ink)', borderColor: 'var(--line)' }}>
+                      {t}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="mt-3">
+                <label htmlFor="note" className="text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>Notiz</label>
+                <textarea id="note" value={note} onChange={(e) => setNote(e.target.value)} rows={2}
+                  placeholder="z. B. Handschrift, 5 und S verwechselt …"
+                  className="mt-1 w-full resize-y rounded-xl border px-3 py-2.5 text-[16px] outline-none focus:ring-2"
+                  style={{ borderColor: 'var(--line)', background: 'var(--bg)', ['--tw-ring-color' as string]: 'var(--blue)' }} />
+              </div>
+              <p className="mt-2 flex items-start gap-1.5 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                <Info size={14} className="mt-px shrink-0" aria-hidden />
+                Das verkleinerte Foto wird lokal im Browser mitgespeichert, damit OCR-Fehler später
+                nachvollziehbar bleiben. Export nur manuell. Bei echten Kundendaten Firmenregeln beachten.
+              </p>
+              <button type="button" onClick={saveCase} disabled={saving}
+                className="mt-3 flex min-h-[60px] w-full items-center justify-center gap-2 rounded-2xl text-[17px] font-extrabold text-white shadow-md disabled:opacity-60"
+                style={{ background: 'linear-gradient(90deg, var(--green), #0a9d52)' }}>
+                <Save size={21} aria-hidden /> {saving ? 'Speichere …' : 'Fall speichern'}
+              </button>
+              {saveMsg && (
+                <p className="fade-up mt-3 flex items-start gap-2 rounded-xl p-3 text-[14px] font-bold leading-snug" role="status"
+                  style={saveMsg.ok
+                    ? { background: 'var(--green-bg)', color: 'var(--green)' }
+                    : { background: 'var(--red-bg)', color: 'var(--red)' }}>
+                  {saveMsg.ok ? <CheckCircle2 size={18} className="mt-px shrink-0" aria-hidden />
+                    : <XCircle size={18} className="mt-px shrink-0" aria-hidden />}
+                  {saveMsg.text}
+                </p>
+              )}
+            </section>
+          </div>
+        )}
+
+        {tab === 'faelle' && (
+          <div className="mt-3 space-y-4">
+            <section className="rounded-2xl border bg-white p-4" style={{ borderColor: 'var(--line)' }} aria-label="Fallliste">
+              <div className="flex flex-wrap items-center gap-2">
+                <SectionTitle icon={<ClipboardList size={20} aria-hidden />}>
+                  {cases.length} {cases.length === 1 ? 'Fall' : 'Fälle'}
+                </SectionTitle>
+                <span className="ml-auto flex flex-wrap gap-2">
+                  <button type="button" onClick={exportJson} disabled={cases.length === 0}
+                    className="flex min-h-[48px] items-center gap-1.5 rounded-xl border px-3 text-[13px] font-bold disabled:opacity-50"
+                    style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
+                    <Download size={15} aria-hidden /> JSON
+                  </button>
+                  <button type="button" onClick={exportCsv} disabled={cases.length === 0}
+                    className="flex min-h-[48px] items-center gap-1.5 rounded-xl border px-3 text-[13px] font-bold disabled:opacity-50"
+                    style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
+                    <Download size={15} aria-hidden /> CSV
+                  </button>
+                </span>
+              </div>
+              <div className="relative mt-3">
+                <Search size={18} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--muted)' }} aria-hidden />
+                <input value={search} onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Suche in Rohtext, Adresse, Notiz …" aria-label="Fälle durchsuchen"
+                  className="min-h-[52px] w-full rounded-xl border py-2.5 pl-10 pr-3 text-[16px] outline-none focus:ring-2"
+                  style={{ borderColor: 'var(--line)', background: 'var(--bg)', ['--tw-ring-color' as string]: 'var(--blue)' }} />
+              </div>
+              <div className="mt-2">
+                <Chips label="Status-Filter" value={statusFilter} onChange={setStatusFilter}
+                  options={[
+                    { v: 'alle', label: 'Alle' }, { v: 'AUTO', label: 'AUTO' },
+                    { v: 'VORSCHLAG', label: 'VORSCHLAG' }, { v: 'UNKLAR', label: 'UNKLAR' },
+                  ]} />
+              </div>
+
+              {casesLoading && <p className="mt-4 text-[15px] font-semibold" style={{ color: 'var(--muted)' }}>Fälle werden geladen …</p>}
+              {casesError && (
+                <p className="mt-4 flex items-start gap-2 rounded-xl p-3 text-[14px] font-bold" role="alert"
+                  style={{ background: 'var(--red-bg)', color: 'var(--red)' }}>
+                  <AlertTriangle size={18} className="mt-px shrink-0" aria-hidden />
+                  Speicher nicht erreichbar: {casesError}
+                </p>
+              )}
+              {!casesLoading && !casesError && filteredCases.length === 0 && (
+                <p className="mt-4 text-[15px] font-semibold" style={{ color: 'var(--muted)' }}>
+                  {cases.length === 0 ? 'Noch keine Fälle gespeichert.' : 'Kein Fall passt zu Suche/Filter.'}
+                </p>
+              )}
+              <ul className="mt-3 space-y-2">
+                {filteredCases.map((c) => {
+                  const v = c.value as {
+                    zeit?: string; formatBestaetigt?: string; parserStatus?: Status;
+                    parserProzent?: number; entscheidung?: string; ocrRohtext?: string;
+                    korrigiert?: Corrected;
+                  };
+                  const cs = STATUS_STYLE[v.parserStatus ?? 'UNKLAR'];
+                  const k = v.korrigiert;
+                  return (
+                    <li key={c.id} className="rounded-xl border p-3" style={{ borderColor: 'var(--line)' }}>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="rounded-full px-2 py-0.5 text-[11px] font-extrabold" style={{ background: cs.bg, color: cs.fg }}>
+                          {v.parserStatus ?? '—'} {v.parserProzent ?? '—'} %
+                        </span>
+                        <span className="text-[13px] font-bold">{v.formatBestaetigt ?? '—'}</span>
+                        <span className="text-[13px] font-semibold" style={{ color: 'var(--muted)' }}>
+                          Entscheidung: {v.entscheidung ?? '—'}
+                        </span>
+                        <span className="ml-auto text-[12px]" style={{ color: 'var(--muted)' }}>
+                          {v.zeit ? new Date(v.zeit).toLocaleString('de-DE') : ''}
+                        </span>
+                      </div>
+                      <p className="mt-1.5 text-[15px] font-bold leading-snug [overflow-wrap:anywhere]">
+                        {k ? [k.name, k.strasse && `${k.strasse} ${k.hausnr}${k.zusatz}`, k.plz && `${k.plz} ${k.ort}`]
+                          .filter(Boolean).join(' · ') || '—' : '—'}
+                      </p>
+                      <p className="font-mono2 mt-0.5 line-clamp-2 text-[12px] [overflow-wrap:anywhere]" style={{ color: 'var(--muted)' }}>
+                        {v.ocrRohtext}
+                      </p>
+                      <div className="mt-2 flex gap-2">
+                        <button type="button" onClick={() => setOpenCase(openCase?.id === c.id ? null : c)}
+                          className="flex min-h-[48px] flex-1 items-center justify-center gap-1.5 rounded-xl border text-[14px] font-bold"
+                          style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
+                          <Eye size={16} aria-hidden /> {openCase?.id === c.id ? 'Schließen' : 'Fall öffnen'}
+                        </button>
+                        <button type="button" onClick={() => deleteCase(c)} disabled={busy}
+                          className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border px-4 text-[14px] font-bold disabled:opacity-50"
+                          style={{ borderColor: 'var(--line)', color: 'var(--red)' }}>
+                          <Trash2 size={16} aria-hidden /> Löschen
+                        </button>
+                      </div>
+                      {openCase?.id === c.id && (
+                        <pre className="font-mono2 fade-up mt-2 max-h-80 overflow-auto whitespace-pre-wrap rounded-xl p-3 text-[12px] leading-relaxed [overflow-wrap:anywhere]"
+                          style={{ background: 'var(--bg)' }}>
+                          {JSON.stringify(c.value, null, 2)}
+                        </pre>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+
+              {cases.length > 0 && (
+                confirmDeleteAll ? (
+                  <div className="mt-4 flex flex-wrap gap-2 rounded-xl p-3" style={{ background: 'var(--red-bg)' }} role="alert">
+                    <span className="w-full text-[14px] font-bold" style={{ color: 'var(--red)' }}>
+                      Wirklich alle {cases.length} Fälle löschen?
+                    </span>
+                    <button type="button" onClick={deleteAll} disabled={busy}
+                      className="min-h-[52px] flex-1 rounded-xl text-[15px] font-extrabold text-white disabled:opacity-60"
+                      style={{ background: 'var(--red)' }}>
+                      {busy ? 'Lösche …' : 'Ja, alle löschen'}
+                    </button>
+                    <button type="button" onClick={() => setConfirmDeleteAll(false)}
+                      className="min-h-[52px] flex-1 rounded-xl border bg-white text-[15px] font-bold"
+                      style={{ borderColor: 'var(--line)' }}>
+                      Abbrechen
+                    </button>
+                  </div>
+                ) : (
+                  <button type="button" onClick={() => setConfirmDeleteAll(true)}
+                    className="mt-4 flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl border text-[15px] font-bold"
+                    style={{ borderColor: 'var(--line)', color: 'var(--red)' }}>
+                    <Trash2 size={17} aria-hidden /> Alle Fälle löschen
+                  </button>
+                )
+              )}
+              <p className="mt-3 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                JSON-Export enthält auch das lokal gespeicherte Foto, CSV bleibt ohne Bilddaten.
+                Export nur manuell über die Buttons oben.
+              </p>
+            </section>
+          </div>
+        )}
+
+        {tab === 'tests' && (
+          <div className="mt-3 space-y-4">
+            <section className="rounded-2xl border bg-white p-4" style={{ borderColor: 'var(--line)' }} aria-label="Testbeispiele">
+              <SectionTitle icon={<FlaskConical size={20} aria-hidden />}>Testbeispiele (nur zum Prüfen des Parsers)</SectionTitle>
+              <div className="mt-3 flex flex-wrap gap-2" role="group" aria-label="Beispielfälle">
+                {TEST_CASES.map((c) => {
+                  const active = activeTest.id === c.id;
+                  return (
+                    <button key={c.id} type="button" aria-pressed={active} onClick={() => setActiveTest(c)}
+                      className="min-h-[48px] rounded-xl border px-3 py-2 text-left text-[13px] font-bold"
+                      style={active
+                        ? { background: 'var(--blue)', color: '#fff', borderColor: 'var(--blue)' }
+                        : { background: 'var(--surface)', color: 'var(--ink)', borderColor: 'var(--line)' }}>
+                      <span className="font-mono2 text-[11px] opacity-70">{c.id}</span> · {c.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="paper relative mt-3 overflow-hidden rounded-lg px-4 py-5">
+                <div className="text-[11px] font-extrabold uppercase tracking-wide" style={{ color: 'var(--red)' }}>
+                  Absender oben links · Stempel · Briefmarke = Störbereiche
+                </div>
+                <div className="font-hand mt-3 text-right text-[clamp(22px,6vw,32px)] font-semibold leading-[1.25] text-[#1d2f45]">
+                  {testResult.lines.map((line, li) => (
+                    <div key={li}>{line.map((s) => s.text).join(' ')}</div>
+                  ))}
+                </div>
+                <div className="mt-2 text-right text-[11px] font-extrabold uppercase tracking-wide" style={{ color: 'var(--green)' }}>
+                  Empfänger unten rechts = Lesebereich
+                </div>
+              </div>
+              <p className="font-mono2 mt-3 text-[13px] [overflow-wrap:anywhere]">{activeTest.raw}</p>
+              <p className="mt-1 text-[14px] font-bold">
+                <span style={{ color: STATUS_STYLE[testResult.overall].fg }}>
+                  {testResult.overall} · {testResult.overallPercent} %
+                </span>{' '}
+                <span className="font-semibold" style={{ color: 'var(--muted)' }}>{testResult.reason}</span>
+              </p>
+              <button type="button"
+                onClick={() => {
+                  setRawText(activeTest.raw);
+                  setTestOpts(activeTest);
+                  setEngine('manuell');
+                  setEngineMsg(null);
+                  setTab('erfassen');
+                }}
+                className="mt-3 flex min-h-[52px] w-full items-center justify-center gap-2 rounded-2xl text-[15px] font-extrabold text-white"
+                style={{ background: 'var(--blue)' }}>
+                <PenLine size={17} aria-hidden /> In Erfassung übernehmen
+              </button>
+            </section>
+
+            <section className="rounded-2xl border bg-white p-4" style={{ borderColor: 'var(--line)' }} aria-label="Verzeichnis und CSV-Import">
+              <SectionTitle icon={<BookOpen size={20} aria-hidden />}>Verzeichnis + Aliasliste</SectionTitle>
+              <p className="mt-2 flex items-start gap-1.5 text-[13px] leading-snug" style={{ color: 'var(--muted)' }}>
+                <Info size={15} className="mt-px shrink-0" aria-hidden />
+                Das Testverzeichnis ist nur Startbestand. Reale Adressen brauchen später das interne
+                Verzeichnis – bis dahin hier per CSV einfügen (wird gespeichert und vom Parser genutzt).
+              </p>
+              <ul className="mt-3 space-y-1.5 text-[14px]">
+                {directory.map((e) => (
+                  <li key={`${e.plz}-${e.strasse}`} className="flex flex-wrap items-baseline gap-x-2">
+                    <span className="font-mono2 font-bold">{e.plz} {e.ort}</span>
+                    <span className="font-semibold">{e.strasse}</span>
+                    <span style={{ color: 'var(--muted)' }}>Nr. {e.houses.join(', ') || '—'}</span>
+                    {e.similarOnly && (
+                      <span className="rounded-full px-2 py-0.5 text-[11px] font-bold" style={{ background: 'var(--amber-bg)', color: 'var(--amber)' }}>
+                        ähnliche Straße / 2. Kandidat
+                      </span>
+                    )}
+                  </li>
+                ))}
+                {aliases.map((a, i) => (
+                  <li key={i} className="flex flex-wrap items-baseline gap-x-2">
+                    <Layers size={14} style={{ color: 'var(--blue)' }} aria-hidden />
+                    <span className="font-semibold">Alias:</span>
+                    <span className="capitalize">{a.phrase.join(' ')}</span>
+                    <span>→ {a.target}</span>
+                  </li>
+                ))}
+              </ul>
+              <label htmlFor="csvimport" className="mt-4 block text-[13px] font-bold">
+                CSV einfügen – eine Zeile je Eintrag
+              </label>
+              <p className="font-mono2 mt-1 text-[12px] leading-relaxed" style={{ color: 'var(--muted)' }}>
+                PLZ;Ort;Straße;Hausnummern (Komma-getrennt)<br />
+                PLZ;Alias;Aliasname;Kanonische Straße
+              </p>
+              <textarea id="csvimport" value={csvText} onChange={(e) => setCsvText(e.target.value)} rows={4}
+                placeholder={'70173;Stuttgart;Königstraße;1,2,3\n70173;Alias;Alte Königstr.;Königstraße'}
+                className="font-mono2 mt-2 w-full resize-y rounded-xl border px-3 py-2.5 text-[14px] leading-relaxed outline-none focus:ring-2"
+                style={{ borderColor: 'var(--line)', background: 'var(--bg)', ['--tw-ring-color' as string]: 'var(--blue)' }} />
+              <button type="button" onClick={importCsv} disabled={busy || !csvText.trim()}
+                className="mt-2 flex min-h-[52px] w-full items-center justify-center gap-2 rounded-2xl text-[15px] font-extrabold text-white disabled:opacity-50"
+                style={{ background: 'var(--blue)' }}>
+                <BookOpen size={17} aria-hidden /> {busy ? 'Importiere …' : 'CSV importieren'}
+              </button>
+              {importResult && (
+                <p className="fade-up mt-2 rounded-xl p-3 text-[14px] font-bold" role="status" style={{ background: 'var(--blue-soft)' }}>
+                  {importResult}
+                </p>
+              )}
+              <p className="mt-3 flex items-start gap-1.5 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                <Ruler size={14} className="mt-px shrink-0" aria-hidden />
+                Installation: Diese Seite lässt sich über „Zum Startbildschirm hinzufügen“ wie eine
+                App ablegen. Fälle und Verzeichnis liegen lokal im Browser dieses Geräts.
+                OCR-Modelle brauchen beim ersten Laden Internet und werden danach vom Browser zwischengespeichert.
+              </p>
+            </section>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
