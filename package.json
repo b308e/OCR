@@ -1,5 +1,6 @@
 {
   "name": "ocr-videocodierung-erfassung",
+  "description": "Mobile Erfassungs-App für Briefadressen: Brief fotografieren, Briefformat schätzen, Empfängerbereich zuschneiden, Adresse per OCR (Tesseract/TrOCR) lesen, gegen lokales Verzeichnis prüfen, korrigieren und Fälle lokal sammeln/exportieren.",
   "private": true,
   "version": "0.1.0",
   "type": "module",
