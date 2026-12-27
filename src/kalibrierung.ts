@@ -255,6 +255,75 @@ export function measureRectMm(
   return { wMm: Math.round(wMm), hMm: Math.round(hMm) };
 }
 
+export interface RectFrac { x: number; y: number; w: number; h: number }
+
+/**
+ * Textfenster-Fallback: dichteste dunkle Textregion innerhalb einer Region
+ * (z. B. des erkannten Umschlags) finden. Liefert das Fenster in Bruchteilen
+ * des Gesamtbilds. Funktioniert auch, wenn der Text seitlich liegt.
+ */
+export function detectTextWindow(
+  source: CanvasImageSource & { width: number; height: number },
+  region: RectFrac = { x: 0, y: 0, w: 1, h: 1 },
+): RectFrac | null {
+  const sw = (source as HTMLImageElement).naturalWidth || source.width;
+  const sh = (source as HTMLImageElement).naturalHeight || source.height;
+  if (!sw || !sh) return null;
+  const rw = Math.max(16, region.w * sw);
+  const rh = Math.max(16, region.h * sh);
+  const scale = Math.min(1, 160 / Math.max(rw, rh));
+  const dw = Math.max(16, Math.round(rw * scale));
+  const dh = Math.max(16, Math.round(rh * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = dw; canvas.height = dh;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(source, region.x * sw, region.y * sh, rw, rh, 0, 0, dw, dh);
+  const data = ctx.getImageData(0, 0, dw, dh).data;
+  const gray = new Uint8Array(dw * dh);
+  for (let i = 0; i < dw * dh; i += 1) {
+    gray[i] = Math.round(0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2]);
+  }
+  const thr = Math.min(otsu(gray), 190);
+  const dark = new Uint8Array(dw * dh);
+  for (let i = 0; i < dw * dh; i += 1) dark[i] = gray[i] <= thr ? 1 : 0;
+  // Integralbild
+  const integral = new Int32Array((dw + 1) * (dh + 1));
+  for (let y = 0; y < dh; y += 1) {
+    let rowSum = 0;
+    for (let x = 0; x < dw; x += 1) {
+      rowSum += dark[y * dw + x];
+      integral[(y + 1) * (dw + 1) + x + 1] = integral[y * (dw + 1) + x + 1] + rowSum;
+    }
+  }
+  const sumRect = (x0: number, y0: number, x1: number, y1: number) =>
+    integral[y1 * (dw + 1) + x1] - integral[y0 * (dw + 1) + x1]
+    - integral[y1 * (dw + 1) + x0] + integral[y0 * (dw + 1) + x0];
+  const borderX = Math.floor(dw * 0.07);
+  const borderY = Math.floor(dh * 0.07);
+  let best: { density: number; x: number; y: number; w: number; h: number } | null = null;
+  for (const wf of [0.3, 0.45, 0.6]) {
+    for (const hf of [0.14, 0.22, 0.32]) {
+      const ww = Math.max(8, Math.round(dw * wf));
+      const hh = Math.max(6, Math.round(dh * hf));
+      for (let y = borderY; y + hh <= dh - borderY; y += 3) {
+        for (let x = borderX; x + ww <= dw - borderX; x += 3) {
+          const cnt = sumRect(x, y, x + ww, y + hh);
+          const density = cnt / (ww * hh);
+          if (!best || density > best.density) best = { density, x, y, w: ww, h: hh };
+        }
+      }
+    }
+  }
+  if (!best || best.density < 0.07) return null;
+  return {
+    x: region.x + (best.x / dw) * region.w,
+    y: region.y + (best.y / dh) * region.h,
+    w: (best.w / dw) * region.w,
+    h: (best.h / dh) * region.h,
+  };
+}
+
 /* ---------- Weißabgleich / Flatfield ---------- */
 
 export interface WhiteCalibration {

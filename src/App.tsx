@@ -12,7 +12,7 @@ import {
 import QRCode from 'react-qr-code';
 import {
   applyAutoWhiteGains, applyWhiteCalibration, captureWhiteCalibration, clearWhiteCalibration,
-  detectBrightQuad, estimateAutoWhiteGains, loadWhiteCalibration, measureRectMm,
+  detectBrightQuad, detectTextWindow, estimateAutoWhiteGains, loadWhiteCalibration, measureRectMm,
   saveWhiteCalibration, warpPerspective,
   type QuadFrac, type WhiteCalibration,
 } from './kalibrierung';
@@ -767,6 +767,68 @@ async function loadHtmlImage(file: File): Promise<HTMLImageElement> {
   }
 }
 
+async function loadImageFromBlob(blob: Blob): Promise<HTMLImageElement> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return img;
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
+/** Bildquelle um deg Grad im Uhrzeigersinn drehen (0/90/180/270) und als PNG-Blob liefern. */
+async function rotateSourceToBlob(
+  source: CanvasImageSource & { width: number; height: number },
+  deg: number,
+): Promise<{ blob: Blob; width: number; height: number }> {
+  const sw = (source as HTMLImageElement).naturalWidth || source.width;
+  const sh = (source as HTMLImageElement).naturalHeight || source.height;
+  const swap = deg === 90 || deg === 270;
+  const canvas = document.createElement('canvas');
+  canvas.width = swap ? sh : sw;
+  canvas.height = swap ? sw : sh;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas nicht verfügbar.');
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate((deg * Math.PI) / 180);
+  ctx.drawImage(source, -sw / 2, -sh / 2);
+  const blob = await new Promise<Blob>((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Drehung fehlgeschlagen.'))), 'image/png'));
+  return { blob, width: canvas.width, height: canvas.height };
+}
+
+/** Rechteck aus einem gedrehten Bild zurück ins ungedrehte Zielkoordinatensystem abbilden. */
+function mapRectFromRotated(
+  rect: RectFrac,
+  rotW: number,
+  rotH: number,
+  origW: number,
+  origH: number,
+  deg: number,
+): RectFrac {
+  const corners = [
+    { u: rect.x * rotW, v: rect.y * rotH },
+    { u: (rect.x + rect.w) * rotW, v: rect.y * rotH },
+    { u: rect.x * rotW, v: (rect.y + rect.h) * rotH },
+    { u: (rect.x + rect.w) * rotW, v: (rect.y + rect.h) * rotH },
+  ].map(({ u, v }) => {
+    if (deg === 90) return { x: v, y: origH - u };
+    if (deg === 180) return { x: origW - u, y: origH - v };
+    if (deg === 270) return { x: origW - v, y: u };
+    return { x: u, y: v };
+  });
+  const xs = corners.map((c) => c.x);
+  const ys = corners.map((c) => c.y);
+  const x0 = Math.max(0, Math.min(...xs));
+  const x1 = Math.min(origW, Math.max(...xs));
+  const y0 = Math.max(0, Math.min(...ys));
+  const y1 = Math.min(origH, Math.max(...ys));
+  return { x: x0 / origW, y: y0 / origH, w: (x1 - x0) / origW, h: (y1 - y0) / origH };
+}
+
 type PreprocessMode = 'original' | 'grau' | 'kontrast' | 'binar';
 interface RectFrac { x: number; y: number; w: number; h: number }
 
@@ -922,6 +984,7 @@ async function makeCrop(
     a4Quad?: QuadFrac | null;
     whiteCal?: WhiteCalibration | null;
     autoWhite?: boolean;
+    rotateDeg?: number;
   } = {},
 ): Promise<{
   blob: Blob; dataUrl: string; thumbDataUrl: string; width: number; height: number;
@@ -992,8 +1055,27 @@ async function makeCrop(
     }
     ctx.putImageData(pixels, 0, 0);
   }
-  const blob = await new Promise<Blob>((resolve, reject) =>
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Zuschnitt konnte nicht erzeugt werden.'))), 'image/png'));
+  // Optional gedreht ausgeben (z. B. hochkant/schräg liegender Umschlag -> Text aufrecht)
+  let blob: Blob;
+  let dataUrl: string;
+  let finalW = canvas.width;
+  let finalH = canvas.height;
+  if (opts.rotateDeg) {
+    const rotated = await rotateSourceToBlob(canvas, opts.rotateDeg);
+    blob = rotated.blob;
+    finalW = rotated.width;
+    finalH = rotated.height;
+    dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(new Error('Bild konnte nicht gelesen werden.'));
+      reader.readAsDataURL(blob);
+    });
+  } else {
+    blob = await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Zuschnitt konnte nicht erzeugt werden.'))), 'image/png'));
+    dataUrl = canvas.toDataURL('image/png');
+  }
 
   const thumb = document.createElement('canvas');
   const tScale = Math.min(1, 1000 / Math.max(img.naturalWidth, img.naturalHeight));
@@ -1004,12 +1086,12 @@ async function makeCrop(
 
   return {
     blob,
-    dataUrl: canvas.toDataURL('image/png'),
+    dataUrl,
     thumbDataUrl: thumb.toDataURL('image/jpeg', 0.72),
     width: img.naturalWidth,
     height: img.naturalHeight,
-    canvasWidth: canvas.width,
-    canvasHeight: canvas.height,
+    canvasWidth: finalW,
+    canvasHeight: finalH,
     a4Quad: usedQuad,
     envelopeMm,
   };
@@ -1040,7 +1122,8 @@ export default function App() {
   });
   const [cropMode, setCropMode] = useState<'fest' | 'auto' | 'vollauto'>(() => {
     const v = localStorage.getItem(`${LS_PREFIX}cropmode`);
-    return v === 'auto' || v === 'vollauto' ? v : 'fest';
+    // 'auto' (nur Umschlag-Rechteck) wird zur Vollautomatik; neu: ebenfalls Vollautomatik
+    return v === 'fest' ? 'fest' : 'vollauto';
   });
   const [envelope, setEnvelope] = useState<RectFrac | null>(null);
   const [detectedRect, setDetectedRect] = useState<RectFrac | null>(null);
@@ -1348,36 +1431,98 @@ export default function App() {
       let locatedRect: RectFrac | null = null;
       let locatedWords: OcrWord[] | null = null;
       let locatedCanvas = { w: 0, h: 0 };
+      let locatedFrameRect: RectFrac = { x: 0, y: 0, w: 1, h: 1 };
+      let locatedRotation = 0;
 
       if (cropMode === 'vollauto') {
-        // Stufe 1: Gesamtbild mit Tesseract lesen und Empfängerblock um die PLZ finden
+        // Stufe 1: Gesamtbild lesen und Empfängerblock um die PLZ finden –
+        // auch wenn der Umschlag hochkant/schräg liegt (alle 4 Drehungen probieren,
+        // dann Textdichte-Fenster als Fallback).
         setOcrStatus('Vollautomatik: Empfängerbereich wird im Gesamtbild gesucht (PLZ) …');
         const full = await makeCrop(photoFile, position, {
           mode: preprocess, directRect: { x: 0, y: 0, w: 1, h: 1 },
           a4: refMode === 'a4', a4Quad, whiteCal: activeWhiteCal, autoWhite: activeAutoWhite,
         });
         setA4Quad(full.a4Quad);
+        const baseImg = await loadImageFromBlob(full.blob);
+        const baseW = full.canvasWidth;
+        const baseH = full.canvasHeight;
         const TesseractLocate = await import('tesseract.js');
         const locateWorker = await TesseractLocate.createWorker('deu+eng', 1);
-        let locateWords: OcrWord[] = [];
-        try {
-          const rec = await locateWorker.recognize(full.blob);
-          locateWords = (rec.data.words ?? []).map((w: { text: string; confidence: number; bbox?: OcrWord['bbox'] }) => ({
+        const recognizeWords = async (blob: Blob): Promise<OcrWord[]> => {
+          const rec = await locateWorker.recognize(blob);
+          return (rec.data.words ?? []).map((w: { text: string; confidence: number; bbox?: OcrWord['bbox'] }) => ({
             text: w.text, confidence: Math.round(w.confidence), bbox: w.bbox,
           }));
+        };
+        try {
+          for (const rot of [0, 90, 180, 270]) {
+            const rotated = rot === 0
+              ? { blob: full.blob, width: baseW, height: baseH }
+              : await rotateSourceToBlob(baseImg, rot);
+            const words = await recognizeWords(rotated.blob);
+            const rectRot = locateRecipient(words, rotated.width, rotated.height);
+            if (rectRot) {
+              locatedRotation = rot;
+              locatedFrameRect = rectRot;
+              locatedWords = words;
+              locatedCanvas = { w: rotated.width, h: rotated.height };
+              locatedRect = mapRectFromRotated(rectRot, rotated.width, rotated.height, baseW, baseH, rot);
+              break;
+            }
+          }
+          if (!locatedRect) {
+            // Fallback: Textfenster per Dichte finden, darauf Drehungen mit kleinerem Bild probieren
+            const region: RectFrac = !full.a4Quad && envelope
+              ? envelope
+              : { x: 0, y: 0, w: 1, h: 1 };
+            const win = detectTextWindow(baseImg, region);
+            if (win) {
+              const cropCanvas = document.createElement('canvas');
+              cropCanvas.width = Math.max(8, Math.round(win.w * baseW));
+              cropCanvas.height = Math.max(8, Math.round(win.h * baseH));
+              const cctx = cropCanvas.getContext('2d');
+              if (cctx) {
+                cctx.drawImage(
+                  baseImg,
+                  win.x * baseW, win.y * baseH, win.w * baseW, win.h * baseH,
+                  0, 0, cropCanvas.width, cropCanvas.height,
+                );
+                let bestPass: { rot: number; words: OcrWord[]; width: number; height: number; score: number } | null = null;
+                for (const rot of [0, 90, 180, 270]) {
+                  const rotated = await rotateSourceToBlob(cropCanvas, rot);
+                  const words = await recognizeWords(rotated.blob);
+                  const hasPlz = words.some((w) => /^\d{5}$/.test(w.text.replace(/\D/g, '')));
+                  const avg = words.length ? words.reduce((s, w) => s + w.confidence, 0) / words.length : 0;
+                  const score = (hasPlz ? 1000 : 0) + avg + Math.min(words.length, 20);
+                  if (!bestPass || score > bestPass.score) {
+                    bestPass = { rot, words, width: rotated.width, height: rotated.height, score };
+                  }
+                  if (hasPlz) break;
+                }
+                if (bestPass && bestPass.words.length > 0) {
+                  locatedRotation = bestPass.rot;
+                  locatedRect = win;
+                  locatedWords = bestPass.words;
+                  locatedCanvas = { w: bestPass.width, h: bestPass.height };
+                  locatedFrameRect = { x: 0, y: 0, w: 1, h: 1 };
+                }
+              }
+            }
+          }
         } finally { await locateWorker.terminate(); }
-        locatedRect = locateRecipient(locateWords, full.canvasWidth, full.canvasHeight);
+
         if (locatedRect) {
-          locatedWords = locateWords;
-          locatedCanvas = { w: full.canvasWidth, h: full.canvasHeight };
           setDetectedRect(locatedRect);
           setPosition(positionFromRect(locatedRect));
           crop = await makeCrop(photoFile, position, {
-            mode: preprocess, directRect: locatedRect,
+            mode: preprocess, directRect: locatedRect, rotateDeg: locatedRotation,
             a4: refMode === 'a4', a4Quad, whiteCal: activeWhiteCal, autoWhite: activeAutoWhite,
           });
           setPhotoThumb(crop.thumbDataUrl);
-          setOcrStatus('Empfängerbereich gefunden – wird jetzt gezielt gelesen …');
+          setOcrStatus(
+            `Empfängerbereich gefunden${locatedRotation ? ` (Drehung ${locatedRotation}° berücksichtigt)` : ''} – wird jetzt gezielt gelesen …`,
+          );
         } else {
           setDetectedRect(null);
           setOcrStatus('Kein Empfängerblock sicher gefunden – fester Lesebereich wird verwendet …');
@@ -1390,8 +1535,8 @@ export default function App() {
           if (!w.bbox) return false;
           const cx = ((w.bbox.x0 + w.bbox.x1) / 2) / locatedCanvas.w;
           const cy = ((w.bbox.y0 + w.bbox.y1) / 2) / locatedCanvas.h;
-          return cx >= locatedRect.x && cx <= locatedRect.x + locatedRect.w
-            && cy >= locatedRect.y && cy <= locatedRect.y + locatedRect.h;
+          return cx >= locatedFrameRect.x && cx <= locatedFrameRect.x + locatedFrameRect.w
+            && cy >= locatedFrameRect.y && cy <= locatedFrameRect.y + locatedFrameRect.h;
         });
         const sorted = [...inRect].sort((a, b) => {
           const ay = a.bbox?.y0 ?? 0; const by = b.bbox?.y0 ?? 0;
@@ -1862,7 +2007,13 @@ export default function App() {
                       />
                     </svg>
                   )}
-                  <div className="pointer-events-none absolute border-4" style={{ left: '2%', top: '3%', width: '34%', height: '24%', borderColor: 'var(--red)', background: 'rgba(207,31,31,.10)' }}>
+                  <div className="pointer-events-none absolute border-4" style={{
+                    left: envelope ? `${envelope.x * 100}%` : '2%',
+                    top: envelope ? `${envelope.y * 100}%` : '3%',
+                    width: envelope ? `${envelope.w * 34}%` : '34%',
+                    height: envelope ? `${envelope.h * 24}%` : '24%',
+                    borderColor: 'var(--red)', background: 'rgba(207,31,31,.10)',
+                  }}>
                     <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--red)' }}>Absender / Störung</span>
                   </div>
                   {cropMode === 'vollauto' && detectedRect && (
