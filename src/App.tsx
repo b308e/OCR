@@ -11,8 +11,8 @@ import {
 } from './adressDB';
 import QRCode from 'react-qr-code';
 import {
-  applyAutoWhiteGains, applyWhiteCalibration, captureWhiteCalibration, clearWhiteCalibration,
-  detectBrightQuad, detectTextWindow, estimateAutoWhiteGains, loadWhiteCalibration, measureRectMm,
+  applyAutoWhiteGains, applyHomography, applyWhiteCalibration, captureWhiteCalibration, clearWhiteCalibration,
+  computeHomography, detectBrightQuad, detectTextWindow, estimateAutoWhiteGains, loadWhiteCalibration, measureRectMm,
   saveWhiteCalibration, warpPerspective,
   type QuadFrac, type WhiteCalibration,
 } from './kalibrierung';
@@ -513,7 +513,7 @@ const TAGS = ['Unschärfe', 'Folienreflexion', 'Stempel', 'Absender', 'Fenster',
 interface Rec { id: string; value: Record<string, unknown>; created_at: string; updated_at: string }
 
 const LS_PREFIX = 'ocr-videocodierung:';
-const APP_VERSION = '0.1.2'; // bei jedem 0.x-Schritt zusammen mit package.json erhöhen
+const APP_VERSION = '0.1.3'; // bei jedem 0.x-Schritt zusammen mit package.json erhöhen
 function readCollection(collection: string): Rec[] {
   try { return JSON.parse(localStorage.getItem(LS_PREFIX + collection) ?? '[]') as Rec[]; }
   catch { return []; }
@@ -845,6 +845,25 @@ function effectiveCropFractions(position: string, envelope: RectFrac | null): Re
   };
 }
 
+function rectCorners(r: RectFrac): { x: number; y: number }[] {
+  return [
+    { x: r.x, y: r.y },
+    { x: r.x + r.w, y: r.y },
+    { x: r.x + r.w, y: r.y + r.h },
+    { x: r.x, y: r.y + r.h },
+  ];
+}
+function withRectCorner(r: RectFrac, idx: number, x: number, y: number): RectFrac {
+  let x0 = r.x; let y0 = r.y; let x1 = r.x + r.w; let y1 = r.y + r.h;
+  if (idx === 0 || idx === 3) x0 = x;
+  if (idx === 1 || idx === 2) x1 = x;
+  if (idx === 0 || idx === 1) y0 = y;
+  if (idx === 2 || idx === 3) y1 = y;
+  if (x1 < x0) { const t = x0; x0 = x1; x1 = t; }
+  if (y1 < y0) { const t = y0; y0 = y1; y1 = t; }
+  return { x: x0, y: y0, w: Math.max(0.02, x1 - x0), h: Math.max(0.02, y1 - y0) };
+}
+
 function otsuThreshold(gray: Uint8Array): number {
   const hist = new Array<number>(256).fill(0);
   for (const g of gray) hist[g] += 1;
@@ -986,6 +1005,8 @@ async function makeCrop(
     whiteCal?: WhiteCalibration | null;
     autoWhite?: boolean;
     rotateDeg?: number;
+    /** 'original' = directRect gilt im ungezerrten Original (wird bei A4-Entzerrung umgerechnet) */
+    directRectSpace?: 'canvas' | 'original';
   } = {},
 ): Promise<{
   blob: Blob; dataUrl: string; thumbDataUrl: string; width: number; height: number;
@@ -1022,8 +1043,30 @@ async function makeCrop(
   }
   const envelopeMm = usedQuad && opts.envelope ? measureRectMm(usedQuad, opts.envelope) : null;
 
-  // Nach A4-Entzerrung beziehen sich Lage-Brüche auf das Blatt selbst (nicht auf den Umschlag im Original)
-  const f = opts.directRect
+  // Nach A4-Entzerrung beziehen sich Lage-Brüche auf das Blatt selbst (nicht auf den Umschlag im Original).
+  // Ein von Hand im Originalfoto markiertes Rechteck wird per Homographie in die Blattebene umgerechnet.
+  let direct = opts.directRect ?? null;
+  if (direct && opts.directRectSpace === 'original' && usedQuad) {
+    const hFwd = computeHomography(usedQuad, [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }]);
+    if (hFwd) {
+      const mapped = [
+        { x: direct.x, y: direct.y },
+        { x: direct.x + direct.w, y: direct.y },
+        { x: direct.x, y: direct.y + direct.h },
+        { x: direct.x + direct.w, y: direct.y + direct.h },
+      ].map((p) => applyHomography(hFwd, p.x, p.y));
+      const xs = mapped.map((p) => p.x);
+      const ys = mapped.map((p) => p.y);
+      const x0 = Math.max(0, Math.min(...xs));
+      const y0 = Math.max(0, Math.min(...ys));
+      direct = {
+        x: x0, y: y0,
+        w: Math.max(0.02, Math.min(1, Math.max(...xs)) - x0),
+        h: Math.max(0.02, Math.min(1, Math.max(...ys)) - y0),
+      };
+    }
+  }
+  const f = direct
     ?? (usedQuad ? cropFractions(position) : effectiveCropFractions(position, opts.envelope ?? null));
   const sx = Math.round(srcCanvas.width * f.x);
   const sy = Math.round(srcCanvas.height * f.y);
@@ -1140,6 +1183,18 @@ export default function App() {
   const [whiteCal, setWhiteCal] = useState<WhiteCalibration | null>(() => loadWhiteCalibration());
   const [whiteMsg, setWhiteMsg] = useState<string | null>(null);
   const [a4Quad, setA4Quad] = useState<QuadFrac | null>(null);
+  // Manuelle Eingriffe (0.1.3): eigene Drehung, Kanten per Ziehen korrigieren, Live-Vorschau
+  const [manualRotate, setManualRotate] = useState<number>(() => {
+    const v = Number.parseInt(localStorage.getItem(`${LS_PREFIX}rotation`) ?? '0', 10);
+    return v === 90 || v === 180 || v === 270 ? v : 0;
+  });
+  useEffect(() => { localStorage.setItem(`${LS_PREFIX}rotation`, String(manualRotate)); }, [manualRotate]);
+  const [editMode, setEditMode] = useState<'aus' | 'a4' | 'brief' | 'adresse'>('aus');
+  const [manualAddrRect, setManualAddrRect] = useState<RectFrac | null>(null);
+  const [processedPreview, setProcessedPreview] = useState('');
+  const [photoSize, setPhotoSize] = useState<{ w: number; h: number } | null>(null);
+  const [locatedRotationSaved, setLocatedRotationSaved] = useState(0);
+  const photoWrapRef = useRef<HTMLDivElement | null>(null);
   const activeWhiteCal = whiteMode === 'kalibriert' && whiteCal ? whiteCal : null;
   const activeAutoWhite = whiteMode === 'auto';
   const [seriesMode, setSeriesMode] = useState(() =>
@@ -1484,6 +1539,8 @@ export default function App() {
       });
       setPhotoThumb(crop.thumbDataUrl);
       setA4Quad(crop.a4Quad);
+      setPhotoSize({ w: crop.width, h: crop.height });
+      setProcessedPreview(crop.dataUrl);
       const aspect = crop.width / Math.max(1, crop.height);
       let a4Msg = '';
       if (refMode === 'a4') {
@@ -1540,6 +1597,9 @@ export default function App() {
       let crop = await makeCrop(photoFile, position, {
         mode: preprocess, envelope,
         a4: refMode === 'a4', a4Quad, whiteCal: activeWhiteCal, autoWhite: activeAutoWhite,
+        directRect: manualAddrRect,
+        directRectSpace: manualAddrRect ? 'original' : 'canvas',
+        rotateDeg: manualRotate,
       });
       setA4Quad(crop.a4Quad);
       setPhotoThumb(crop.thumbDataUrl);
@@ -1551,7 +1611,7 @@ export default function App() {
       let locatedFrameRect: RectFrac = { x: 0, y: 0, w: 1, h: 1 };
       let locatedRotation = 0;
 
-      if (cropMode === 'vollauto') {
+      if (cropMode === 'vollauto' && !manualAddrRect) {
         // Stufe 1: Gesamtbild lesen und Empfängerblock um die PLZ finden –
         // auch wenn der Umschlag hochkant/schräg liegt (alle 4 Drehungen probieren,
         // dann Textdichte-Fenster als Fallback).
@@ -1632,8 +1692,10 @@ export default function App() {
         if (locatedRect) {
           setDetectedRect(locatedRect);
           setPosition(positionFromRect(locatedRect));
+          setLocatedRotationSaved(locatedRotation);
           crop = await makeCrop(photoFile, position, {
-            mode: preprocess, directRect: locatedRect, rotateDeg: locatedRotation,
+            mode: preprocess, directRect: locatedRect,
+            rotateDeg: (locatedRotation + manualRotate) % 360,
             a4: refMode === 'a4', a4Quad, whiteCal: activeWhiteCal, autoWhite: activeAutoWhite,
           });
           setPhotoThumb(crop.thumbDataUrl);
@@ -1646,6 +1708,7 @@ export default function App() {
         }
       }
 
+      setProcessedPreview(crop.dataUrl);
       if (engine === 'tesseract' && locatedRect && locatedWords) {
         // Stufe 2 (Tesseract): Wörter aus Stufe 1 innerhalb des Blocks wiederverwenden
         const inRect = locatedWords.filter((w) => {
@@ -1736,6 +1799,8 @@ export default function App() {
       a4Erkannt: Boolean(a4Quad),
       zuschnittModus: cropMode,
       zoneFixiert: lockZones,
+      eigeneDrehung: manualRotate,
+      manuellerAdressbereich: manualAddrRect,
       gefundenerEmpfaengerBereich: detectedRect,
       umschlagErkannt: Boolean(envelope),
       serie: seriesMode,
@@ -1807,9 +1872,11 @@ export default function App() {
           setHeightMm('');
           setRatioPreset('');
           setFormatTouched(false);
+          setManualAddrRect(null);
         }
         setEnvelope(null);
         setDetectedRect(null);
+        setProcessedPreview('');
         setSaveMsg(null);
         setEngineMsg(null);
         setOcrStatus(`Serie: Brief #${nr} gespeichert. Jetzt den nächsten Brief fotografieren.${aliasNote}`);
@@ -1992,6 +2059,65 @@ export default function App() {
     setWhiteMsg('Gespeicherte Weiß-Kalibrierung gelöscht. „Automatisch pro Bild“ bleibt verfügbar.');
   };
 
+  // Eckpunkt einer Kontur per Ziehen verschieben (Koordinaten in Bild-Bruchteilen)
+  const startDrag = (kind: 'a4' | 'brief' | 'adresse', idx: number) =>
+    (e: React.PointerEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const move = (ev: PointerEvent) => {
+        const el = photoWrapRef.current;
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        const x = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+        const y = Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height));
+        if (kind === 'a4') {
+          setA4Quad((prev) => {
+            if (!prev) return prev;
+            const n = [...prev] as unknown as QuadFrac;
+            (n as unknown as { x: number; y: number }[])[idx] = { x, y };
+            return n;
+          });
+        } else if (kind === 'brief') {
+          setEnvelope((prev) => (prev ? withRectCorner(prev, idx, x, y) : prev));
+        } else {
+          setManualAddrRect((prev) => (prev ? withRectCorner(prev, idx, x, y) : prev));
+        }
+      };
+      const up = () => window.removeEventListener('pointermove', move);
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up, { once: true });
+    };
+
+  // Live-Vorschau des verarbeiteten OCR-Bildes bei jeder Schalter-Änderung aktualisieren
+  const refreshProcessedPreview = async () => {
+    if (!photoFile) return;
+    try {
+      const previewRotate = manualAddrRect
+        ? manualRotate
+        : (manualRotate + (cropMode === 'vollauto' && detectedRect ? locatedRotationSaved : 0)) % 360;
+      const c = await makeCrop(photoFile, position, {
+        mode: preprocess,
+        envelope,
+        a4: refMode === 'a4',
+        a4Quad,
+        whiteCal: activeWhiteCal,
+        autoWhite: activeAutoWhite,
+        directRect: manualAddrRect
+          ?? (cropMode === 'vollauto' && detectedRect ? detectedRect : null),
+        directRectSpace: manualAddrRect ? 'original' : 'canvas',
+        rotateDeg: previewRotate,
+      });
+      setProcessedPreview(c.dataUrl);
+    } catch { /* Vorschau bleibt, OCR meldet Fehler später */ }
+  };
+
+  useEffect(() => {
+    if (!photoFile) return;
+    const t = window.setTimeout(() => { void refreshProcessedPreview(); }, 500);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [photoFile, preprocess, cropMode, refMode, whiteMode, manualRotate, position, envelope, a4Quad, manualAddrRect, detectedRect, locatedRotationSaved]);
+
   const onOsmFile = async (file: File | null) => {
     if (!file) return;
     setOsmStatus(`Adressdatei „${file.name}“ wird eingelesen …`);
@@ -2055,6 +2181,22 @@ export default function App() {
     : tab === 'ergebnis' ? 'Ergebnis und Korrektur'
     : tab === 'faelle' ? 'Gesammelte Fälle' : 'Testbeispiele und Verzeichnis';
 
+  const renderHandles = (kind: 'a4' | 'brief' | 'adresse', corners: { x: number; y: number }[]) =>
+    corners.map((p, i) => (
+      <button
+        key={`${kind}-${i}`}
+        type="button"
+        aria-label={`Eckpunkt ${i + 1} ziehen`}
+        onPointerDown={startDrag(kind, i)}
+        className="absolute z-30 h-9 w-9 -translate-x-1/2 -translate-y-1/2 touch-none rounded-full border-[3px] bg-white shadow-md"
+        style={{
+          left: `${p.x * 100}%`,
+          top: `${p.y * 100}%`,
+          borderColor: kind === 'a4' ? 'var(--blue)' : kind === 'brief' ? 'var(--green)' : '#ea580c',
+        }}
+      />
+    ));
+
   return (
     <div
       data-safe-area-inset-root
@@ -2114,13 +2256,21 @@ export default function App() {
                 </label>
               </div>
               {photoUrl && (
-                <div className="relative mt-3 overflow-hidden rounded-2xl border bg-white" style={{ borderColor: 'var(--line)' }}>
-                  <img src={photoUrl} alt="Fotografierter Brief" className="block max-h-[420px] w-full object-contain" />
+                <div
+                  ref={photoWrapRef}
+                  className="relative mt-3 overflow-hidden rounded-2xl border bg-white"
+                  style={{
+                    borderColor: 'var(--line)',
+                    aspectRatio: photoSize ? `${photoSize.w}/${photoSize.h}` : undefined,
+                    minHeight: photoSize ? undefined : 220,
+                  }}
+                >
+                  <img src={photoUrl} alt="Fotografierter Brief" className="absolute inset-0 h-full w-full object-cover" />
                   {refMode === 'a4' && a4Quad && (
                     <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
                       <polygon
                         points={a4Quad.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
-                        fill="rgba(0,75,155,.10)" stroke="var(--blue)" strokeWidth="1.5" vectorEffect="non-scaling-stroke"
+                        fill="rgba(0,75,155,.10)" stroke="var(--blue)" strokeWidth="3" vectorEffect="non-scaling-stroke"
                       />
                     </svg>
                   )}
@@ -2152,14 +2302,28 @@ export default function App() {
                     </div>
                   )}
                   <div className="pointer-events-none absolute border-4" style={{
-                    left: `${(cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null)).x * 100}%`,
-                    top: `${(cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null)).y * 100}%`,
-                    width: `${(cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null)).w * 100}%`,
-                    height: `${(cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null)).h * 100}%`,
+                    left: `${(manualAddrRect ?? (cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null))).x * 100}%`,
+                    top: `${(manualAddrRect ?? (cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null))).y * 100}%`,
+                    width: `${(manualAddrRect ?? (cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null))).w * 100}%`,
+                    height: `${(manualAddrRect ?? (cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null))).h * 100}%`,
                     borderColor: 'var(--green)', background: 'rgba(10,125,66,.08)',
                   }}>
-                    <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--green)' }}>Empfänger lesen</span>
+                    <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--green)' }}>
+                      {manualAddrRect ? 'Empfänger lesen (manuell gesetzt)' : 'Empfänger lesen'}
+                    </span>
                   </div>
+                  {editMode === 'a4' && a4Quad && renderHandles('a4', a4Quad)}
+                  {editMode === 'brief' && envelope && renderHandles('brief', rectCorners(envelope))}
+                  {editMode === 'adresse' && manualAddrRect && renderHandles('adresse', rectCorners(manualAddrRect))}
+                </div>
+              )}
+              {processedPreview && (
+                <div className="mt-2">
+                  <p className="text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                    Vorschau: so wird gelesen (Drehung/Vorverarbeitung/Abgleich angewendet)
+                  </p>
+                  <img src={processedPreview} alt="Verarbeitetes OCR-Bild (Vorschau)"
+                    className="mt-1 max-h-[300px] w-full rounded-xl border bg-white object-contain" style={{ borderColor: 'var(--line)' }} />
                 </div>
               )}
               {ocrStatus && <p className="mt-2 rounded-xl bg-white/80 p-3 text-[14px] font-semibold" role="status">{ocrStatus}</p>}
@@ -2217,6 +2381,70 @@ export default function App() {
                     ? 'Vollautomatik liest erst das Gesamtbild, sucht die PLZ und nimmt den Empfängerblock um sie herum als Lesebereich – Lage unten wird dabei automatisch gesetzt. Ohne sicheren Treffer gilt „fest“.'
                     : 'Automatisch sucht den hellen Umschlag im Foto und legt den Lesebereich relativ dazu – die Lage-Auswahl unten bleibt trotzdem maßgeblich. Ohne sicheren Treffer gilt automatisch „fest“. Hoch/Quer und Seitenverhältnis kommen in allen Modi automatisch aus dem Foto.'}
                 </p>
+              </div>
+              <div className="mt-3">
+                <Chips
+                  label="Eigene Drehung (wird auf das OCR-Bild angewandt)"
+                  value={String(manualRotate)}
+                  onChange={(v) => setManualRotate(Number(v))}
+                  options={[
+                    { v: '0', label: '0° wie fotografiert' },
+                    { v: '90', label: '90°' },
+                    { v: '180', label: '180°' },
+                    { v: '270', label: '270°' },
+                  ]}
+                />
+                <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                  Dreht das verarbeitete Bild sichtbar in der Vorschau unten. In der Vollautomatik
+                  kommt sie zur automatisch gefundenen Drehung dazu.
+                </p>
+              </div>
+              <div className="mt-3">
+                <Chips
+                  label="Kanten von Hand korrigieren (Ecken im Foto ziehen)"
+                  value={editMode}
+                  onChange={(v) => setEditMode(v as 'aus' | 'a4' | 'brief' | 'adresse')}
+                  options={[
+                    { v: 'aus', label: 'Aus (nur anzeigen)' },
+                    { v: 'a4', label: 'DIN A4' },
+                    { v: 'brief', label: 'Umschlag (Brief)' },
+                    { v: 'adresse', label: 'Adresse markieren' },
+                  ]}
+                />
+                <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                  {editMode === 'aus'
+                    ? 'Erkannte Kanten werden angezeigt: blau = DIN A4, gestrichelt = Umschlag, violett = gefundene Adresse. Zum Korrigieren oben die Kontur wählen und Eckpunkte im Foto ziehen.'
+                    : 'Zieh die Eckpunkte der gewählten Kontur im Foto an die richtige Stelle – Vorschau und Erkennung übernehmen die Änderung sofort.'}
+                </p>
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {editMode === 'a4' && !a4Quad && (
+                    <button type="button"
+                      onClick={() => { setRefMode('a4'); setA4Quad([{ x: 0.08, y: 0.08 }, { x: 0.92, y: 0.08 }, { x: 0.92, y: 0.92 }, { x: 0.08, y: 0.92 }]); }}
+                      className="min-h-[48px] rounded-xl border px-3 text-[13px] font-extrabold" style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
+                      A4-Viereck setzen
+                    </button>
+                  )}
+                  {editMode === 'brief' && !envelope && (
+                    <button type="button"
+                      onClick={() => setEnvelope({ x: 0.15, y: 0.15, w: 0.7, h: 0.7 })}
+                      className="min-h-[48px] rounded-xl border px-3 text-[13px] font-extrabold" style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
+                      Umschlag-Rechteck setzen
+                    </button>
+                  )}
+                  {editMode === 'adresse' && !manualAddrRect && (
+                    <button type="button"
+                      onClick={() => setManualAddrRect(effectiveCropFractions(position, envelope))}
+                      className="min-h-[48px] rounded-xl border px-3 text-[13px] font-extrabold" style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
+                      Adressbereich hier setzen
+                    </button>
+                  )}
+                  {manualAddrRect && (
+                    <button type="button" onClick={() => setManualAddrRect(null)}
+                      className="min-h-[48px] rounded-xl border px-3 text-[13px] font-extrabold" style={{ borderColor: 'var(--line)', color: 'var(--red)' }}>
+                      Manuellen Adressbereich löschen
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="mt-3">
                 <Chips
