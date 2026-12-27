@@ -10,6 +10,12 @@ import {
   type AdressEntry,
 } from './adressDB';
 import QRCode from 'react-qr-code';
+import {
+  applyAutoWhiteGains, applyWhiteCalibration, captureWhiteCalibration, clearWhiteCalibration,
+  detectBrightQuad, estimateAutoWhiteGains, loadWhiteCalibration, measureRectMm,
+  saveWhiteCalibration, warpPerspective,
+  type QuadFrac, type WhiteCalibration,
+} from './kalibrierung';
 
 /* ================= Verzeichnis & Parser (bestehend, erweitert) ================= */
 
@@ -908,21 +914,64 @@ function positionFromRect(r: RectFrac): string {
 async function makeCrop(
   file: File,
   position: string,
-  opts: { mode?: PreprocessMode; envelope?: RectFrac | null; directRect?: RectFrac | null } = {},
-): Promise<{ blob: Blob; dataUrl: string; thumbDataUrl: string; width: number; height: number; canvasWidth: number; canvasHeight: number }> {
+  opts: {
+    mode?: PreprocessMode;
+    envelope?: RectFrac | null;
+    directRect?: RectFrac | null;
+    a4?: boolean;
+    a4Quad?: QuadFrac | null;
+    whiteCal?: WhiteCalibration | null;
+    autoWhite?: boolean;
+  } = {},
+): Promise<{
+  blob: Blob; dataUrl: string; thumbDataUrl: string; width: number; height: number;
+  canvasWidth: number; canvasHeight: number;
+  a4Quad: QuadFrac | null; envelopeMm: { wMm: number; hMm: number } | null;
+}> {
   const img = await loadHtmlImage(file);
-  const f = opts.directRect ?? effectiveCropFractions(position, opts.envelope ?? null);
-  const sx = Math.round(img.naturalWidth * f.x);
-  const sy = Math.round(img.naturalHeight * f.y);
-  const sw = Math.round(img.naturalWidth * f.w);
-  const sh = Math.round(img.naturalHeight * f.h);
+
+  // Arbeitsbild (max. 1600 px): Weißabgleich/Flatfield in Originalkoordinaten anwenden
+  const workScale = Math.min(1, 1600 / Math.max(1, img.naturalWidth, img.naturalHeight));
+  const work = document.createElement('canvas');
+  work.width = Math.max(1, Math.round(img.naturalWidth * workScale));
+  work.height = Math.max(1, Math.round(img.naturalHeight * workScale));
+  const wctx = work.getContext('2d');
+  if (!wctx) throw new Error('Canvas nicht verfügbar.');
+  wctx.drawImage(img, 0, 0, work.width, work.height);
+  if (opts.whiteCal) {
+    const px = wctx.getImageData(0, 0, work.width, work.height);
+    applyWhiteCalibration(px.data, work.width, work.height, opts.whiteCal);
+    wctx.putImageData(px, 0, 0);
+  } else if (opts.autoWhite) {
+    // Weißabgleich pro Bild (wird bei jedem Foto neu geschätzt, abschaltbar über die Auswahl)
+    const px = wctx.getImageData(0, 0, work.width, work.height);
+    applyAutoWhiteGains(px.data, estimateAutoWhiteGains(px.data));
+    wctx.putImageData(px, 0, 0);
+  }
+
+  // Optional: auf die DIN-A4-Ebene entzerren (bekannte Kantenlänge 210 x 297 mm)
+  let srcCanvas: HTMLCanvasElement = work;
+  let usedQuad: QuadFrac | null = opts.a4Quad ?? null;
+  if (opts.a4) {
+    if (!usedQuad) usedQuad = detectBrightQuad(work);
+    if (usedQuad) srcCanvas = warpPerspective(work, usedQuad);
+  }
+  const envelopeMm = usedQuad && opts.envelope ? measureRectMm(usedQuad, opts.envelope) : null;
+
+  // Nach A4-Entzerrung beziehen sich Lage-Brüche auf das Blatt selbst (nicht auf den Umschlag im Original)
+  const f = opts.directRect
+    ?? (usedQuad ? cropFractions(position) : effectiveCropFractions(position, opts.envelope ?? null));
+  const sx = Math.round(srcCanvas.width * f.x);
+  const sy = Math.round(srcCanvas.height * f.y);
+  const sw = Math.round(srcCanvas.width * f.w);
+  const sh = Math.round(srcCanvas.height * f.h);
   const scale = Math.min(2.5, Math.max(0.25, 1600 / Math.max(1, sw)));
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(sw * scale);
   canvas.height = Math.round(sh * scale);
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas nicht verfügbar.');
-  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  ctx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
   const mode = opts.mode ?? 'kontrast';
   if (mode !== 'original') {
     const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -961,6 +1010,8 @@ async function makeCrop(
     height: img.naturalHeight,
     canvasWidth: canvas.width,
     canvasHeight: canvas.height,
+    a4Quad: usedQuad,
+    envelopeMm,
   };
 }
 
@@ -995,6 +1046,18 @@ export default function App() {
   const [detectedRect, setDetectedRect] = useState<RectFrac | null>(null);
   const [lockZones, setLockZones] = useState(() =>
     localStorage.getItem(`${LS_PREFIX}zonefix`) === '1');
+  // Referenzebene (DIN A4) + Weißabgleich-Auswahl pro Bild: aus / automatisch / kalibriert
+  const [refMode, setRefMode] = useState<'keine' | 'a4'>(() =>
+    localStorage.getItem(`${LS_PREFIX}referenz`) === 'a4' ? 'a4' : 'keine');
+  const [whiteMode, setWhiteMode] = useState<'aus' | 'auto' | 'kalibriert'>(() => {
+    const v = localStorage.getItem(`${LS_PREFIX}whitemode`);
+    return v === 'aus' || v === 'kalibriert' ? v : 'auto';
+  });
+  const [whiteCal, setWhiteCal] = useState<WhiteCalibration | null>(() => loadWhiteCalibration());
+  const [whiteMsg, setWhiteMsg] = useState<string | null>(null);
+  const [a4Quad, setA4Quad] = useState<QuadFrac | null>(null);
+  const activeWhiteCal = whiteMode === 'kalibriert' && whiteCal ? whiteCal : null;
+  const activeAutoWhite = whiteMode === 'auto';
   const [seriesMode, setSeriesMode] = useState(() =>
     localStorage.getItem(`${LS_PREFIX}seriesmode`) === '1');
   const [seriesCount, setSeriesCount] = useState(0);
@@ -1002,6 +1065,8 @@ export default function App() {
   useEffect(() => { localStorage.setItem(`${LS_PREFIX}cropmode`, cropMode); }, [cropMode]);
   useEffect(() => { localStorage.setItem(`${LS_PREFIX}seriesmode`, seriesMode ? '1' : '0'); }, [seriesMode]);
   useEffect(() => { localStorage.setItem(`${LS_PREFIX}zonefix`, lockZones ? '1' : '0'); }, [lockZones]);
+  useEffect(() => { localStorage.setItem(`${LS_PREFIX}referenz`, refMode); }, [refMode]);
+  useEffect(() => { localStorage.setItem(`${LS_PREFIX}whitemode`, whiteMode); }, [whiteMode]);
   const [widthMm, setWidthMm] = useState('');
   const [heightMm, setHeightMm] = useState('');
   const [ratioPreset, setRatioPreset] = useState('');
@@ -1201,17 +1266,41 @@ export default function App() {
     setEngineMsg(null);
     try {
       setDetectedRect(null);
+      setA4Quad(null);
       let env: RectFrac | null = null;
-      if (cropMode !== 'fest') {
+      if (cropMode !== 'fest' || refMode === 'a4') {
         env = await detectEnvelope(file).catch(() => null);
         setEnvelope(env);
       } else {
         setEnvelope(null);
       }
-      const crop = await makeCrop(file, position, { mode: preprocess, envelope: env });
+      const crop = await makeCrop(file, position, {
+        mode: preprocess,
+        envelope: env,
+        a4: refMode === 'a4',
+        a4Quad: null,
+        whiteCal: activeWhiteCal,
+        autoWhite: activeAutoWhite,
+      });
       setPhotoThumb(crop.thumbDataUrl);
+      setA4Quad(crop.a4Quad);
       const aspect = crop.width / Math.max(1, crop.height);
-      if (!lockZones) {
+      let a4Msg = '';
+      if (refMode === 'a4') {
+        if (crop.a4Quad && crop.envelopeMm) {
+          a4Msg = ` DIN A4 erkannt & entzerrt; Umschlag gemessen: ${crop.envelopeMm.wMm}×${crop.envelopeMm.hMm} mm.`;
+          if (!lockZones) {
+            setWidthMm(String(crop.envelopeMm.wMm));
+            setHeightMm(String(crop.envelopeMm.hMm));
+            setFormatTouched(false);
+          }
+        } else if (crop.a4Quad) {
+          a4Msg = ' DIN A4 erkannt & entzerrt (keine sichere Umschlag-Messung).';
+        } else {
+          a4Msg = ' Kein DIN-A4-Viereck sicher erkannt – normale Verarbeitung ohne Entzerrung.';
+        }
+      }
+      if (!lockZones && !(refMode === 'a4' && crop.envelopeMm)) {
         // Automatisch aus dem Foto: Seitenverhältnis + Hoch/Quer (Format folgt daraus)
         setRatioPreset(aspect.toFixed(3));
         setOrientation(aspect > 1.08 ? 'quer' : aspect < 0.92 ? 'hoch' : 'quadratisch');
@@ -1228,7 +1317,7 @@ export default function App() {
                 : ' Kein Umschlag sicher erkannt – fester Lesebereich wird verwendet. Jetzt OCR versuchen.'
           : cropMode === 'vollauto'
             ? ' Vollautomatik sucht den Empfängerbereich beim Lesen (PLZ im Gesamtbild).'
-            : ' Jetzt OCR versuchen.'),
+            : ' Jetzt OCR versuchen.') + a4Msg,
       );
     } catch (e) {
       setEngineMsg(`Foto konnte nicht gelesen werden: ${e instanceof Error ? e.message : String(e)}`);
@@ -1248,7 +1337,11 @@ export default function App() {
     setOcrBusy(true);
     setEngineMsg(null);
     try {
-      let crop = await makeCrop(photoFile, position, { mode: preprocess, envelope });
+      let crop = await makeCrop(photoFile, position, {
+        mode: preprocess, envelope,
+        a4: refMode === 'a4', a4Quad, whiteCal: activeWhiteCal, autoWhite: activeAutoWhite,
+      });
+      setA4Quad(crop.a4Quad);
       setPhotoThumb(crop.thumbDataUrl);
       let text = '';
       let foundWords: OcrWord[] = [];
@@ -1261,7 +1354,9 @@ export default function App() {
         setOcrStatus('Vollautomatik: Empfängerbereich wird im Gesamtbild gesucht (PLZ) …');
         const full = await makeCrop(photoFile, position, {
           mode: preprocess, directRect: { x: 0, y: 0, w: 1, h: 1 },
+          a4: refMode === 'a4', a4Quad, whiteCal: activeWhiteCal, autoWhite: activeAutoWhite,
         });
+        setA4Quad(full.a4Quad);
         const TesseractLocate = await import('tesseract.js');
         const locateWorker = await TesseractLocate.createWorker('deu+eng', 1);
         let locateWords: OcrWord[] = [];
@@ -1277,7 +1372,10 @@ export default function App() {
           locatedCanvas = { w: full.canvasWidth, h: full.canvasHeight };
           setDetectedRect(locatedRect);
           setPosition(positionFromRect(locatedRect));
-          crop = await makeCrop(photoFile, position, { mode: preprocess, directRect: locatedRect });
+          crop = await makeCrop(photoFile, position, {
+            mode: preprocess, directRect: locatedRect,
+            a4: refMode === 'a4', a4Quad, whiteCal: activeWhiteCal, autoWhite: activeAutoWhite,
+          });
           setPhotoThumb(crop.thumbDataUrl);
           setOcrStatus('Empfängerbereich gefunden – wird jetzt gezielt gelesen …');
         } else {
@@ -1371,6 +1469,9 @@ export default function App() {
       adressblockLage: position,
       engine,
       bildvorverarbeitung: preprocess,
+      referenzModus: refMode,
+      weissabgleich: whiteMode,
+      a4Erkannt: Boolean(a4Quad),
       zuschnittModus: cropMode,
       zoneFixiert: lockZones,
       gefundenerEmpfaengerBereich: detectedRect,
@@ -1604,6 +1705,31 @@ export default function App() {
     setAliasSuggestions(list);
   };
 
+  const onWhiteCalFile = async (file: File | null) => {
+    if (!file) return;
+    setWhiteMsg('Kalibrierung wird aus dem Weißbild berechnet …');
+    try {
+      const img = await loadHtmlImage(file);
+      const cal = captureWhiteCalibration(img);
+      saveWhiteCalibration(cal);
+      setWhiteCal(cal);
+      setWhiteMode('kalibriert');
+      setWhiteMsg(
+        `Weiß-Kalibrierung gespeichert (${new Date(cal.createdAt).toLocaleString('de-DE')}). ` +
+        'Sie wird jetzt bei jedem Bild angewendet – über „Weißabgleich“ jederzeit abschaltbar.',
+      );
+    } catch (e) {
+      setWhiteMsg(`Kalibrierung nicht gespeichert: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const onClearWhiteCal = () => {
+    clearWhiteCalibration();
+    setWhiteCal(null);
+    if (whiteMode === 'kalibriert') setWhiteMode('auto');
+    setWhiteMsg('Gespeicherte Weiß-Kalibrierung gelöscht. „Automatisch pro Bild“ bleibt verfügbar.');
+  };
+
   const onOsmFile = async (file: File | null) => {
     if (!file) return;
     setOsmStatus(`Adressdatei „${file.name}“ wird eingelesen …`);
@@ -1728,6 +1854,14 @@ export default function App() {
               {photoUrl && (
                 <div className="relative mt-3 overflow-hidden rounded-2xl border bg-white" style={{ borderColor: 'var(--line)' }}>
                   <img src={photoUrl} alt="Fotografierter Brief" className="block max-h-[420px] w-full object-contain" />
+                  {refMode === 'a4' && a4Quad && (
+                    <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                      <polygon
+                        points={a4Quad.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                        fill="rgba(0,75,155,.10)" stroke="var(--blue)" strokeWidth="1.5" vectorEffect="non-scaling-stroke"
+                      />
+                    </svg>
+                  )}
                   <div className="pointer-events-none absolute border-4" style={{ left: '2%', top: '3%', width: '34%', height: '24%', borderColor: 'var(--red)', background: 'rgba(207,31,31,.10)' }}>
                     <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--red)' }}>Absender / Störung</span>
                   </div>
@@ -1815,6 +1949,61 @@ export default function App() {
                     ? 'Vollautomatik liest erst das Gesamtbild, sucht die PLZ und nimmt den Empfängerblock um sie herum als Lesebereich – Lage unten wird dabei automatisch gesetzt. Ohne sicheren Treffer gilt „fest“.'
                     : 'Automatisch sucht den hellen Umschlag im Foto und legt den Lesebereich relativ dazu – die Lage-Auswahl unten bleibt trotzdem maßgeblich. Ohne sicheren Treffer gilt automatisch „fest“. Hoch/Quer und Seitenverhältnis kommen in allen Modi automatisch aus dem Foto.'}
                 </p>
+              </div>
+              <div className="mt-3">
+                <Chips
+                  label="Referenzebene (Kalibrierung Geometrie)"
+                  value={refMode}
+                  onChange={(v) => { setRefMode(v as 'keine' | 'a4'); setA4Quad(null); }}
+                  options={[
+                    { v: 'keine', label: 'Keine (wie bisher)' },
+                    { v: 'a4', label: 'DIN A4 unter dem Brief' },
+                  ]}
+                />
+                <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                  DIN A4: Brief flach auf ein weißes A4-Blatt legen, alle 4 Blattecken im Foto sichtbar.
+                  Die App entzerrt die Perspektive auf die Blattebene (210×297 mm) und misst den Umschlag in mm
+                  (Format wird Messung statt Schätzung). Ohne sichere Eckenerkennung wird normal weitergearbeitet.
+                </p>
+              </div>
+              <div className="mt-3 rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: 'var(--surface)' }}>
+                <Chips
+                  label="Weißabgleich / Flatfield (bei jedem Bild, abschaltbar)"
+                  value={whiteMode}
+                  onChange={(v) => setWhiteMode(v as 'aus' | 'auto' | 'kalibriert')}
+                  options={[
+                    { v: 'aus', label: 'Aus' },
+                    { v: 'auto', label: 'Automatisch pro Bild' },
+                    { v: 'kalibriert', label: 'Kalibriert (Weißblatt)' },
+                  ]}
+                />
+                <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                  {whiteMode === 'aus'
+                    ? 'Kein Weißabgleich – Bilder werden unverändert (außer der gewählten Vorverarbeitung) gelesen.'
+                    : whiteMode === 'auto'
+                      ? 'Bei jedem Bild wird der Weißpunkt aus den hellsten Bereichen neu geschätzt. Kein Blatt nötig.'
+                      : whiteCal
+                        ? `Gespeicherte Kalibrierung vom ${new Date(whiteCal.createdAt).toLocaleString('de-DE')} wird bei jedem Bild angewendet (Weißabgleich + Vignettierung).`
+                        : 'Noch keine Kalibrierung gespeichert – bitte unten ein Weißbild aufnehmen oder „Automatisch pro Bild“ wählen.'}
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <label className="flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-xl border px-3 text-[13px] font-extrabold"
+                    style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
+                    <FileText size={16} aria-hidden /> Weißes Blatt fotografieren (Kalibrierung)
+                    <input type="file" accept="image/*" capture="environment" className="sr-only"
+                      onChange={(e) => { void onWhiteCalFile(e.target.files?.[0] ?? null); e.target.value = ''; }} />
+                  </label>
+                  {whiteCal && (
+                    <button type="button" onClick={onClearWhiteCal}
+                      className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border px-3 text-[13px] font-extrabold"
+                      style={{ borderColor: 'var(--line)', color: 'var(--red)' }}>
+                      <Trash2 size={15} aria-hidden /> Kalibrierung löschen
+                    </button>
+                  )}
+                </div>
+                {whiteMsg && (
+                  <p className="mt-2 text-[12px] font-semibold leading-snug" role="status">{whiteMsg}</p>
+                )}
               </div>
               <button
                 type="button" disabled={ocrBusy} onClick={() => void tryEngine()}
