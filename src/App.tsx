@@ -3,7 +3,7 @@ import './index.css';
 import {
   ScanLine, Camera, FileText, CheckCircle2, AlertTriangle, XCircle, Info,
   Save, Trash2, Search, Download, BookOpen, ClipboardList, FlaskConical,
-  PenLine, RefreshCw, Ruler, Mail, Layers, Eye, Database, MapPin, BarChart3, QrCode,
+  PenLine, RefreshCw, Ruler, Mail, Layers, Eye, Database, MapPin, BarChart3, QrCode, Share2,
 } from 'lucide-react';
 import {
   extractPlz, loadCachedEntries, loadManualFile, loadPrefix, nominatimFallback,
@@ -513,6 +513,7 @@ const TAGS = ['Unschärfe', 'Folienreflexion', 'Stempel', 'Absender', 'Fenster',
 interface Rec { id: string; value: Record<string, unknown>; created_at: string; updated_at: string }
 
 const LS_PREFIX = 'ocr-videocodierung:';
+const APP_VERSION = '0.1.2'; // bei jedem 0.x-Schritt zusammen mit package.json erhöhen
 function readCollection(collection: string): Rec[] {
   try { return JSON.parse(localStorage.getItem(LS_PREFIX + collection) ?? '[]') as Rec[]; }
   catch { return []; }
@@ -1189,6 +1190,15 @@ export default function App() {
   const [aliasSuggestions, setAliasSuggestions] = useState<AliasSuggestion[]>(() => loadAliasSuggestions());
   const [qrState, setQrState] = useState<{ id: string; url?: string; error?: string } | null>(null);
   const [transferMsg, setTransferMsg] = useState<string | null>(null);
+  // Versionshinweis / Zwangsupdate-Schalter / Teilen (0.1.2)
+  const [forceUpdate, setForceUpdate] = useState(() =>
+    localStorage.getItem(`${LS_PREFIX}zwangsupdate`) === '1');
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const updateClickedRef = useRef(false);
+  useEffect(() => { localStorage.setItem(`${LS_PREFIX}zwangsupdate`, forceUpdate ? '1' : '0'); }, [forceUpdate]);
 
   const [activeTest, setActiveTest] = useState<CaseDef>(TEST_CASES[0]);
 
@@ -1241,6 +1251,113 @@ export default function App() {
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Neue Version erkennen (Service Worker): beim Start, beim Sichtbarwerden, alle 30 Min.
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    let cancelled = false;
+    const attach = async () => {
+      try {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (!reg || cancelled) return;
+        if (reg.waiting && navigator.serviceWorker.controller) setUpdateAvailable(true);
+        reg.addEventListener('updatefound', () => {
+          const nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener('statechange', () => {
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+              setUpdateAvailable(true);
+              setUpdateDismissed(false);
+            }
+          });
+        });
+      } catch { /* kein SW im Dev-Modus o. ä. */ }
+    };
+    void attach();
+    const poll = () => {
+      navigator.serviceWorker.getRegistration().then((r) => r?.update()).catch(() => undefined);
+    };
+    const onVisible = () => { if (document.visibilityState === 'visible') poll(); };
+    document.addEventListener('visibilitychange', onVisible);
+    const iv = window.setInterval(poll, 30 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisible);
+      window.clearInterval(iv);
+    };
+  }, []);
+
+  // Nach Klick auf „Jetzt aktualisieren“: bei Controllerwechsel genau einmal neu laden
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const onControllerChange = () => {
+      if (updateClickedRef.current) window.location.reload();
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+    return () => navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+  }, []);
+
+  const checkForUpdate = async (manual = false) => {
+    if (!('serviceWorker' in navigator)) {
+      if (manual) setNoticeMsg('Kein Service Worker aktiv (z. B. im Entwicklungsmodus).');
+      return;
+    }
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (!reg) {
+        if (manual) setNoticeMsg('Noch kein Service Worker registriert.');
+        return;
+      }
+      await reg.update();
+      if (reg.waiting || reg.installing) {
+        setUpdateAvailable(true);
+        setUpdateDismissed(false);
+        if (manual) setNoticeMsg('Neue Version gefunden – bitte unten aktualisieren.');
+      } else if (manual) {
+        setNoticeMsg(`Bereits aktuell: Version ${APP_VERSION}.`);
+      }
+    } catch {
+      if (manual) setNoticeMsg('Update-Prüfung fehlgeschlagen (offline?). Später erneut versuchen.');
+    }
+  };
+
+  const applyUpdate = async () => {
+    updateClickedRef.current = true;
+    setUpdating(true);
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg) {
+        if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        else await reg.update();
+        if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+      }
+    } catch { /* Fallback: gleich neu laden */ }
+    window.setTimeout(() => window.location.reload(), 6000);
+  };
+
+  const shareApp = async () => {
+    const url = window.location.href.split('#')[0];
+    const data = {
+      title: 'OCR Videocodierung Erfassung',
+      text: 'Briefadressen fotografieren, per OCR lesen und gegen das Adressverzeichnis prüfen:',
+      url,
+    };
+    try {
+      if (navigator.share) {
+        await navigator.share(data);
+        return;
+      }
+      throw new Error('no-share');
+    } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') return;
+      try {
+        await navigator.clipboard.writeText(url);
+        setNoticeMsg(`Link zum Teilen kopiert: ${url}`);
+      } catch {
+        setNoticeMsg(`Teilen hier nicht verfügbar – Link: ${url}`);
+      }
+    }
+  };
 
   const { directory, aliases } = useMemo(() => {
     const dir: DirEntry[] = BASE_DIRECTORY.map((e) => ({ ...e, houses: [...e.houses] }));
@@ -1954,7 +2071,7 @@ export default function App() {
             <ScanLine size={20} aria-hidden /> OCR Videocodierung Erfassung
           </span>
           <span className="ml-auto rounded-full bg-white/15 px-2 py-1 text-[11px] font-semibold">
-            Handy zuerst · große Touch-Flächen
+            Version {APP_VERSION}
           </span>
         </div>
         <nav className="mx-auto flex max-w-5xl gap-1 px-2 pb-2" aria-label="Bereiche">
@@ -2571,6 +2688,11 @@ export default function App() {
                   {cases.length} {cases.length === 1 ? 'Fall' : 'Fälle'}
                 </SectionTitle>
                 <span className="ml-auto flex flex-wrap gap-2">
+                  <button type="button" onClick={() => void shareApp()}
+                    className="flex min-h-[48px] items-center gap-1.5 rounded-xl border px-3 text-[13px] font-bold"
+                    style={{ borderColor: 'var(--line)', color: 'var(--blue-deep)' }}>
+                    <Share2 size={15} aria-hidden /> Teilen
+                  </button>
                   <button type="button" onClick={exportJson} disabled={cases.length === 0}
                     className="flex min-h-[48px] items-center gap-1.5 rounded-xl border px-3 text-[13px] font-bold disabled:opacity-50"
                     style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
@@ -2883,6 +3005,53 @@ export default function App() {
                   {importResult}
                 </p>
               )}
+              <div className="mt-4 rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: 'var(--bg)' }}>
+                <p className="text-[13px] font-extrabold">Version &amp; Updates</p>
+                <p className="mt-1 text-[13px] leading-snug" style={{ color: 'var(--muted)' }}>
+                  Installierte Version: <strong style={{ color: 'var(--ink)' }}>{APP_VERSION}</strong>
+                  {updateAvailable ? ' · Neue Version verfügbar!' : ' · aktuell'}
+                </p>
+                <p className="mt-3 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                  Zwangsupdate
+                </p>
+                <div className="mt-1.5">
+                  <Chips label="Zwangsupdate" value={forceUpdate ? 'an' : 'aus'}
+                    onChange={(v) => { setForceUpdate(v === 'an'); setUpdateDismissed(false); }}
+                    options={[
+                      { v: 'aus', label: 'Aus – Hinweis wegklickbar' },
+                      { v: 'an', label: 'An – Aktualisieren nötig' },
+                    ]} />
+                </div>
+                <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                  {forceUpdate
+                    ? 'An: Bei einer neuen Version erscheint eine Sperre, die erst nach dem Aktualisieren weitergeht. Ungespeicherte Eingaben vorher sichern!'
+                    : 'Aus (Standard): Neue Version wird nur angezeigt, du kannst sie wegklicken und später aktualisieren.'}
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button type="button" onClick={() => void checkForUpdate(true)}
+                    className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border px-3 text-[13px] font-extrabold"
+                    style={{ borderColor: 'var(--line)', color: 'var(--blue)', background: 'var(--surface)' }}>
+                    <RefreshCw size={15} aria-hidden /> Nach Update suchen
+                  </button>
+                  {updateAvailable && (
+                    <button type="button" onClick={() => void applyUpdate()} disabled={updating}
+                      className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl px-3 text-[13px] font-extrabold text-white disabled:opacity-60"
+                      style={{ background: 'var(--blue)' }}>
+                      <RefreshCw size={15} aria-hidden /> {updating ? 'Aktualisiere …' : 'Jetzt aktualisieren'}
+                    </button>
+                  )}
+                  <button type="button" onClick={() => void shareApp()}
+                    className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border px-3 text-[13px] font-extrabold"
+                    style={{ borderColor: 'var(--line)', color: 'var(--blue-deep)', background: 'var(--surface)' }}>
+                    <Share2 size={15} aria-hidden /> App teilen
+                  </button>
+                </div>
+                {noticeMsg && (
+                  <p className="mt-2 rounded-lg p-2.5 text-[13px] font-semibold leading-snug" role="status" style={{ background: 'var(--blue-soft)' }}>
+                    {noticeMsg}
+                  </p>
+                )}
+              </div>
               <p className="mt-3 flex items-start gap-1.5 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
                 <Ruler size={14} className="mt-px shrink-0" aria-hidden />
                 Installation: Diese Seite lässt sich über „Zum Startbildschirm hinzufügen“ wie eine
@@ -2893,6 +3062,45 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {updateAvailable && !updateDismissed && (
+        forceUpdate ? (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4" role="alertdialog" aria-label="Update erforderlich">
+            <div className="w-full max-w-sm rounded-2xl bg-white p-5 text-center shadow-xl">
+              <p className="text-[18px] font-extrabold" style={{ color: 'var(--blue-deep)' }}>Neue Version verfügbar</p>
+              <p className="mt-2 text-[14px] leading-snug">
+                Version {APP_VERSION} ist installiert, eine neuere Version ist bereit.
+                Zwangsupdate ist eingeschaltet: Bitte jetzt aktualisieren, um weiterzuarbeiten.
+                Nicht gespeicherte Eingaben gehen dabei verloren.
+              </p>
+              <button type="button" onClick={() => void applyUpdate()} disabled={updating}
+                className="mt-4 flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl text-[16px] font-extrabold text-white disabled:opacity-60"
+                style={{ background: 'linear-gradient(90deg, var(--blue-dark), var(--blue))' }}>
+                <RefreshCw size={18} aria-hidden /> {updating ? 'Aktualisiere …' : 'Jetzt aktualisieren'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="fixed bottom-3 left-3 right-3 z-50 mx-auto max-w-xl rounded-2xl border bg-white p-3 shadow-xl sm:left-auto sm:right-4"
+            role="status" style={{ borderColor: 'var(--line)' }}>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="min-w-0 flex-1 text-[14px] font-bold leading-snug">
+                Neue Version verfügbar (installiert: {APP_VERSION})
+              </p>
+              <button type="button" onClick={() => void applyUpdate()} disabled={updating}
+                className="min-h-[48px] rounded-xl px-3 text-[14px] font-extrabold text-white disabled:opacity-60"
+                style={{ background: 'var(--blue)' }}>
+                {updating ? 'Aktualisiere …' : 'Jetzt aktualisieren'}
+              </button>
+              <button type="button" onClick={() => setUpdateDismissed(true)}
+                className="min-h-[48px] rounded-xl border px-3 text-[14px] font-bold"
+                style={{ borderColor: 'var(--line)' }}>
+                Später
+              </button>
+            </div>
+          </div>
+        )
+      )}
     </div>
   );
 }

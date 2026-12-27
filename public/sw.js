@@ -1,4 +1,7 @@
-const CACHE = 'ocr-erfassung-v3';
+const CACHE = 'ocr-erfassung-v4';
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') self.skipWaiting();
+});
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(['./'])));
   self.skipWaiting();
