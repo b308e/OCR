@@ -852,18 +852,71 @@ async function detectEnvelope(file: File): Promise<RectFrac | null> {
   };
 }
 
+/** Empfängerblock aus OCR-Wörtern finden: PLZ-Wort suchen, Zeilen darüber/darum als Block nehmen. */
+function locateRecipient(
+  words: OcrWord[],
+  canvasW: number,
+  canvasH: number,
+): RectFrac | null {
+  if (canvasW <= 0 || canvasH <= 0) return null;
+  const withBox = words.filter((w) => w.bbox);
+  const candidates = withBox.filter((w) => /^\d{5}$/.test(w.text.replace(/\D/g, '')));
+  let best: { score: number; rect: RectFrac } | null = null;
+  for (const cand of candidates) {
+    const b = cand.bbox as NonNullable<OcrWord['bbox']>;
+    const cy = (b.y0 + b.y1) / 2 / canvasH;
+    if (cy < 0.15) continue; // Absender-PLZ ganz oben überspringen
+    const lineH = Math.max(1, b.y1 - b.y0);
+    const yMin = b.y0 - lineH * 4.5;
+    const yMax = b.y1 + lineH * 1.3;
+    const cluster = withBox.filter((w) => {
+      const wb = w.bbox as NonNullable<OcrWord['bbox']>;
+      const wy = (wb.y0 + wb.y1) / 2;
+      return wy >= yMin && wy <= yMax;
+    });
+    if (cluster.length < 2) continue;
+    const lineYs = cluster.map((w) => Math.round((w.bbox as NonNullable<OcrWord['bbox']>).y0 / Math.max(4, lineH / 2)));
+    const lines = new Set(lineYs).size;
+    const score = lines * 10 + (lineH / canvasH) * 200 + cy * 5;
+    let x0 = canvasW; let x1 = 0; let yy0 = canvasH; let yy1 = 0;
+    for (const w of cluster) {
+      const wb = w.bbox as NonNullable<OcrWord['bbox']>;
+      x0 = Math.min(x0, wb.x0); x1 = Math.max(x1, wb.x1);
+      yy0 = Math.min(yy0, wb.y0); yy1 = Math.max(yy1, wb.y1);
+    }
+    const mx = canvasW * 0.03; const my = lineH * 0.7;
+    const rect: RectFrac = {
+      x: Math.max(0, (x0 - mx) / canvasW),
+      y: Math.max(0, (yy0 - my) / canvasH),
+      w: Math.min(1, (x1 + mx) / canvasW) - Math.max(0, (x0 - mx) / canvasW),
+      h: Math.min(1, (yy1 + my) / canvasH) - Math.max(0, (yy0 - my) / canvasH),
+    };
+    if (rect.w > 0.08 && rect.h > 0.03 && (!best || score > best.score)) best = { score, rect };
+  }
+  return best?.rect ?? null;
+}
+
+function positionFromRect(r: RectFrac): string {
+  const cx = r.x + r.w / 2;
+  const cy = r.y + r.h / 2;
+  if (cx >= 0.55 && cy >= 0.55) return 'unten-rechts';
+  if (cx >= 0.55) return 'mitte-rechts';
+  if (cx < 0.4 && cy >= 0.55) return 'unten-links';
+  return 'mitte';
+}
+
 async function makeCrop(
   file: File,
   position: string,
-  opts: { mode?: PreprocessMode; envelope?: RectFrac | null } = {},
-): Promise<{ blob: Blob; dataUrl: string; thumbDataUrl: string; width: number; height: number }> {
+  opts: { mode?: PreprocessMode; envelope?: RectFrac | null; directRect?: RectFrac | null } = {},
+): Promise<{ blob: Blob; dataUrl: string; thumbDataUrl: string; width: number; height: number; canvasWidth: number; canvasHeight: number }> {
   const img = await loadHtmlImage(file);
-  const f = effectiveCropFractions(position, opts.envelope ?? null);
+  const f = opts.directRect ?? effectiveCropFractions(position, opts.envelope ?? null);
   const sx = Math.round(img.naturalWidth * f.x);
   const sy = Math.round(img.naturalHeight * f.y);
   const sw = Math.round(img.naturalWidth * f.w);
   const sh = Math.round(img.naturalHeight * f.h);
-  const scale = Math.min(2.5, Math.max(1, 1600 / Math.max(1, sw)));
+  const scale = Math.min(2.5, Math.max(0.25, 1600 / Math.max(1, sw)));
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(sw * scale);
   canvas.height = Math.round(sh * scale);
@@ -906,6 +959,8 @@ async function makeCrop(
     thumbDataUrl: thumb.toDataURL('image/jpeg', 0.72),
     width: img.naturalWidth,
     height: img.naturalHeight,
+    canvasWidth: canvas.width,
+    canvasHeight: canvas.height,
   };
 }
 
@@ -932,15 +987,21 @@ export default function App() {
     const v = localStorage.getItem(`${LS_PREFIX}preprocess`);
     return v === 'original' || v === 'grau' || v === 'binar' ? v : 'kontrast';
   });
-  const [cropMode, setCropMode] = useState<'fest' | 'auto'>(() =>
-    localStorage.getItem(`${LS_PREFIX}cropmode`) === 'auto' ? 'auto' : 'fest');
+  const [cropMode, setCropMode] = useState<'fest' | 'auto' | 'vollauto'>(() => {
+    const v = localStorage.getItem(`${LS_PREFIX}cropmode`);
+    return v === 'auto' || v === 'vollauto' ? v : 'fest';
+  });
   const [envelope, setEnvelope] = useState<RectFrac | null>(null);
+  const [detectedRect, setDetectedRect] = useState<RectFrac | null>(null);
+  const [lockZones, setLockZones] = useState(() =>
+    localStorage.getItem(`${LS_PREFIX}zonefix`) === '1');
   const [seriesMode, setSeriesMode] = useState(() =>
     localStorage.getItem(`${LS_PREFIX}seriesmode`) === '1');
   const [seriesCount, setSeriesCount] = useState(0);
   useEffect(() => { localStorage.setItem(`${LS_PREFIX}preprocess`, preprocess); }, [preprocess]);
   useEffect(() => { localStorage.setItem(`${LS_PREFIX}cropmode`, cropMode); }, [cropMode]);
   useEffect(() => { localStorage.setItem(`${LS_PREFIX}seriesmode`, seriesMode ? '1' : '0'); }, [seriesMode]);
+  useEffect(() => { localStorage.setItem(`${LS_PREFIX}zonefix`, lockZones ? '1' : '0'); }, [lockZones]);
   const [widthMm, setWidthMm] = useState('');
   const [heightMm, setHeightMm] = useState('');
   const [ratioPreset, setRatioPreset] = useState('');
@@ -1139,8 +1200,9 @@ export default function App() {
     setOcrWords([]);
     setEngineMsg(null);
     try {
+      setDetectedRect(null);
       let env: RectFrac | null = null;
-      if (cropMode === 'auto') {
+      if (cropMode !== 'fest') {
         env = await detectEnvelope(file).catch(() => null);
         setEnvelope(env);
       } else {
@@ -1149,18 +1211,24 @@ export default function App() {
       const crop = await makeCrop(file, position, { mode: preprocess, envelope: env });
       setPhotoThumb(crop.thumbDataUrl);
       const aspect = crop.width / Math.max(1, crop.height);
-      setRatioPreset(aspect.toFixed(3));
-      setOrientation(aspect > 1.08 ? 'quer' : aspect < 0.92 ? 'hoch' : 'quadratisch');
-      setWidthMm('');
-      setHeightMm('');
-      setFormatTouched(false);
+      if (!lockZones) {
+        // Automatisch aus dem Foto: Seitenverhältnis + Hoch/Quer (Format folgt daraus)
+        setRatioPreset(aspect.toFixed(3));
+        setOrientation(aspect > 1.08 ? 'quer' : aspect < 0.92 ? 'hoch' : 'quadratisch');
+        setWidthMm('');
+        setHeightMm('');
+        setFormatTouched(false);
+      }
       if (engine === 'manuell') setEngine('tesseract');
       setOcrStatus(
-        `Foto geladen: ${crop.width}×${crop.height}, Seitenverhältnis ${aspect.toFixed(2)}:1. ` +
+        `Foto geladen: ${crop.width}×${crop.height}, Seitenverhältnis ${aspect.toFixed(2)}:1` +
+        (lockZones ? ' – Zone fixiert, Verhältnis/Lage/Format bleiben wie eingestellt.' : '.') +
         (cropMode === 'auto'
-          ? env ? 'Umschlag automatisch erkannt – Lesebereich relativ zum Umschlag. Jetzt OCR versuchen.'
-                : 'Kein Umschlag sicher erkannt – fester Lesebereich wird verwendet. Jetzt OCR versuchen.'
-          : 'Jetzt OCR versuchen.'),
+          ? env ? ' Umschlag automatisch erkannt – Lesebereich relativ zum Umschlag. Jetzt OCR versuchen.'
+                : ' Kein Umschlag sicher erkannt – fester Lesebereich wird verwendet. Jetzt OCR versuchen.'
+          : cropMode === 'vollauto'
+            ? ' Vollautomatik sucht den Empfängerbereich beim Lesen (PLZ im Gesamtbild).'
+            : ' Jetzt OCR versuchen.'),
       );
     } catch (e) {
       setEngineMsg(`Foto konnte nicht gelesen werden: ${e instanceof Error ? e.message : String(e)}`);
@@ -1180,11 +1248,69 @@ export default function App() {
     setOcrBusy(true);
     setEngineMsg(null);
     try {
-      const crop = await makeCrop(photoFile, position, { mode: preprocess, envelope });
+      let crop = await makeCrop(photoFile, position, { mode: preprocess, envelope });
       setPhotoThumb(crop.thumbDataUrl);
       let text = '';
       let foundWords: OcrWord[] = [];
-      if (engine === 'tesseract') {
+      let locatedRect: RectFrac | null = null;
+      let locatedWords: OcrWord[] | null = null;
+      let locatedCanvas = { w: 0, h: 0 };
+
+      if (cropMode === 'vollauto') {
+        // Stufe 1: Gesamtbild mit Tesseract lesen und Empfängerblock um die PLZ finden
+        setOcrStatus('Vollautomatik: Empfängerbereich wird im Gesamtbild gesucht (PLZ) …');
+        const full = await makeCrop(photoFile, position, {
+          mode: preprocess, directRect: { x: 0, y: 0, w: 1, h: 1 },
+        });
+        const TesseractLocate = await import('tesseract.js');
+        const locateWorker = await TesseractLocate.createWorker('deu+eng', 1);
+        let locateWords: OcrWord[] = [];
+        try {
+          const rec = await locateWorker.recognize(full.blob);
+          locateWords = (rec.data.words ?? []).map((w: { text: string; confidence: number; bbox?: OcrWord['bbox'] }) => ({
+            text: w.text, confidence: Math.round(w.confidence), bbox: w.bbox,
+          }));
+        } finally { await locateWorker.terminate(); }
+        locatedRect = locateRecipient(locateWords, full.canvasWidth, full.canvasHeight);
+        if (locatedRect) {
+          locatedWords = locateWords;
+          locatedCanvas = { w: full.canvasWidth, h: full.canvasHeight };
+          setDetectedRect(locatedRect);
+          setPosition(positionFromRect(locatedRect));
+          crop = await makeCrop(photoFile, position, { mode: preprocess, directRect: locatedRect });
+          setPhotoThumb(crop.thumbDataUrl);
+          setOcrStatus('Empfängerbereich gefunden – wird jetzt gezielt gelesen …');
+        } else {
+          setDetectedRect(null);
+          setOcrStatus('Kein Empfängerblock sicher gefunden – fester Lesebereich wird verwendet …');
+        }
+      }
+
+      if (engine === 'tesseract' && locatedRect && locatedWords) {
+        // Stufe 2 (Tesseract): Wörter aus Stufe 1 innerhalb des Blocks wiederverwenden
+        const inRect = locatedWords.filter((w) => {
+          if (!w.bbox) return false;
+          const cx = ((w.bbox.x0 + w.bbox.x1) / 2) / locatedCanvas.w;
+          const cy = ((w.bbox.y0 + w.bbox.y1) / 2) / locatedCanvas.h;
+          return cx >= locatedRect.x && cx <= locatedRect.x + locatedRect.w
+            && cy >= locatedRect.y && cy <= locatedRect.y + locatedRect.h;
+        });
+        const sorted = [...inRect].sort((a, b) => {
+          const ay = a.bbox?.y0 ?? 0; const by = b.bbox?.y0 ?? 0;
+          const lh = Math.max(6, ((a.bbox?.y1 ?? 0) - ay) || 10);
+          return Math.abs(ay - by) > lh * 0.6 ? ay - by : (a.bbox?.x0 ?? 0) - (b.bbox?.x0 ?? 0);
+        });
+        const lines: string[] = [];
+        let lastY: number | null = null;
+        for (const w of sorted) {
+          const y = w.bbox?.y0 ?? 0;
+          const lh = Math.max(6, ((w.bbox?.y1 ?? y) - y) || 10);
+          if (lastY === null || Math.abs(y - lastY) > lh * 0.6) { lines.push(w.text); lastY = y; }
+          else lines[lines.length - 1] += ` ${w.text}`;
+        }
+        text = lines.join('\n');
+        foundWords = inRect;
+      } else if (engine === 'tesseract') {
         setOcrStatus('Tesseract.js lädt Sprachdaten deu+eng …');
         const Tesseract = await import('tesseract.js');
         const worker = await Tesseract.createWorker('deu+eng', 1, {
@@ -1246,6 +1372,8 @@ export default function App() {
       engine,
       bildvorverarbeitung: preprocess,
       zuschnittModus: cropMode,
+      zoneFixiert: lockZones,
+      gefundenerEmpfaengerBereich: detectedRect,
       umschlagErkannt: Boolean(envelope),
       serie: seriesMode,
       ocrRohtext: rawText,
@@ -1309,11 +1437,16 @@ export default function App() {
         setPhotoThumb('');
         setOcrWords([]);
         setTestOpts({});
-        setWidthMm('');
-        setHeightMm('');
-        setRatioPreset('');
-        setFormatTouched(false);
+        if (!lockZones) {
+          // Ohne Fixierung: Verhältnis/Hoch-Quer/Maße/Format für den nächsten Brief neu schätzen.
+          // Mit „Zone fixieren“ (gleiche Briefe) bleiben alle diese Einstellungen bestehen.
+          setWidthMm('');
+          setHeightMm('');
+          setRatioPreset('');
+          setFormatTouched(false);
+        }
         setEnvelope(null);
+        setDetectedRect(null);
         setSaveMsg(null);
         setEngineMsg(null);
         setOcrStatus(`Serie: Brief #${nr} gespeichert. Jetzt den nächsten Brief fotografieren.${aliasNote}`);
@@ -1598,6 +1731,15 @@ export default function App() {
                   <div className="pointer-events-none absolute border-4" style={{ left: '2%', top: '3%', width: '34%', height: '24%', borderColor: 'var(--red)', background: 'rgba(207,31,31,.10)' }}>
                     <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--red)' }}>Absender / Störung</span>
                   </div>
+                  {cropMode === 'vollauto' && detectedRect && (
+                    <div className="pointer-events-none absolute border-4" style={{
+                      left: `${detectedRect.x * 100}%`, top: `${detectedRect.y * 100}%`,
+                      width: `${detectedRect.w * 100}%`, height: `${detectedRect.h * 100}%`,
+                      borderColor: '#7c3aed', background: 'rgba(124,58,237,.10)',
+                    }}>
+                      <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: '#7c3aed' }}>Empfänger automatisch gefunden</span>
+                    </div>
+                  )}
                   {cropMode === 'auto' && envelope && (
                     <div className="pointer-events-none absolute border-4 border-dashed" style={{
                       left: `${envelope.x * 100}%`, top: `${envelope.y * 100}%`,
@@ -1608,10 +1750,10 @@ export default function App() {
                     </div>
                   )}
                   <div className="pointer-events-none absolute border-4" style={{
-                    left: `${effectiveCropFractions(position, cropMode === 'auto' ? envelope : null).x * 100}%`,
-                    top: `${effectiveCropFractions(position, cropMode === 'auto' ? envelope : null).y * 100}%`,
-                    width: `${effectiveCropFractions(position, cropMode === 'auto' ? envelope : null).w * 100}%`,
-                    height: `${effectiveCropFractions(position, cropMode === 'auto' ? envelope : null).h * 100}%`,
+                    left: `${(cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null)).x * 100}%`,
+                    top: `${(cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null)).y * 100}%`,
+                    width: `${(cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null)).w * 100}%`,
+                    height: `${(cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null)).h * 100}%`,
                     borderColor: 'var(--green)', background: 'rgba(10,125,66,.08)',
                   }}>
                     <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--green)' }}>Empfänger lesen</span>
@@ -1661,15 +1803,17 @@ export default function App() {
                 <Chips
                   label="Zuschnitt"
                   value={cropMode}
-                  onChange={(v) => { setCropMode(v as 'fest' | 'auto'); setEnvelope(null); }}
+                  onChange={(v) => { setCropMode(v as 'fest' | 'auto' | 'vollauto'); setEnvelope(null); setDetectedRect(null); }}
                   options={[
                     { v: 'fest', label: 'Fest nach Lage (unten)' },
                     { v: 'auto', label: 'Umschlag automatisch erkennen' },
+                    { v: 'vollauto', label: 'Vollautomatik: Empfänger finden' },
                   ]}
                 />
                 <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
-                  Automatisch sucht den hellen Umschlag im Foto und legt den Lesebereich relativ dazu –
-                  die Lage-Auswahl unten bleibt trotzdem maßgeblich. Ohne sicheren Treffer gilt automatisch „fest“.
+                  {cropMode === 'vollauto'
+                    ? 'Vollautomatik liest erst das Gesamtbild, sucht die PLZ und nimmt den Empfängerblock um sie herum als Lesebereich – Lage unten wird dabei automatisch gesetzt. Ohne sicheren Treffer gilt „fest“.'
+                    : 'Automatisch sucht den hellen Umschlag im Foto und legt den Lesebereich relativ dazu – die Lage-Auswahl unten bleibt trotzdem maßgeblich. Ohne sicheren Treffer gilt automatisch „fest“. Hoch/Quer und Seitenverhältnis kommen in allen Modi automatisch aus dem Foto.'}
                 </p>
               </div>
               <button
@@ -1741,6 +1885,22 @@ export default function App() {
               <p className="mt-2 text-[13px]" style={{ color: 'var(--muted)' }}>
                 <span className="font-bold" style={{ color: 'var(--red)' }}>Rot = Störbereich:</span>{' '}
                 Absender oben links, Stempel, Briefmarke, Barcode – unten als Störungs-Tags markieren.
+              </p>
+              <p className="mt-3 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                Zone fixieren (gleiche Briefe in Serie)
+              </p>
+              <div className="mt-1.5">
+                <Chips label="Zone fixieren" value={lockZones ? 'an' : 'aus'}
+                  onChange={(v) => setLockZones(v === 'an')}
+                  options={[
+                    { v: 'aus', label: 'Aus – pro Foto neu schätzen' },
+                    { v: 'an', label: 'An – alles bleibt gleich' },
+                  ]} />
+              </div>
+              <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                {lockZones
+                  ? 'Fixiert: Seitenverhältnis, Hoch/Quer, Maße (mm), Lage, Fensterbrief und bestätigtes Format bleiben für die nächsten Briefe unverändert – ideal bei vielen gleichen Briefen. Nur der Empfängerbereich wird pro Foto neu gesucht (Vollautomatik), falls gewählt.'
+                  : 'Aus: Seitenverhältnis und Hoch/Quer werden bei jedem Foto automatisch neu aus dem Bild bestimmt; Lage und Fensterbrief stellst du pro Brief ein (bzw. Vollautomatik).'}
               </p>
 
               <div className="mt-3 rounded-xl p-3" style={{ background: 'var(--blue-soft)' }} role="status">
