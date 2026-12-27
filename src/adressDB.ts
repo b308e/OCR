@@ -171,6 +171,40 @@ export async function loadCachedEntries(): Promise<{ entries: AdressEntry[]; pre
   return { entries, prefixes };
 }
 
+/**
+ * Fallback außerhalb der BW-Datei: Nominatim (OSM-Suchdienst) online fragen.
+ * Nur bei Bedarf (PLZ nicht in der lokalen BW-Datenbank) und nach
+ * menschlicher Aktion (Tippen/Analysieren) — öffentliche Instanz, max. ~1 Anfrage/Sekunde,
+ * Attribution erforderlich (wird in der App angezeigt).
+ * © OpenStreetMap-Mitwirkende (ODbL).
+ */
+export async function nominatimFallback(rawText: string): Promise<AdressEntry[]> {
+  const q = rawText.replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (!q) return [];
+  const params = new URLSearchParams({
+    q,
+    format: 'jsonv2',
+    addressdetails: '1',
+    limit: '5',
+    countrycodes: 'de',
+    'accept-language': 'de',
+  });
+  const res = await fetch(`https://nominatim.openstreetmap.org/search?${params.toString()}`);
+  if (!res.ok) throw new Error(`Nominatim (OSM online) nicht erreichbar (HTTP ${res.status}).`);
+  const data = await res.json() as Array<{ address?: Record<string, string> }>;
+  const out: AdressEntry[] = [];
+  for (const item of data) {
+    const a = item.address ?? {};
+    const plz = (a.postcode ?? '').trim();
+    const ort = (a.city ?? a.town ?? a.village ?? a.municipality ?? '').trim();
+    const strasse = (a.road ?? '').trim();
+    const hnr = (a.house_number ?? '').trim();
+    if (!/^\d{5}$/.test(plz) || !strasse) continue;
+    out.push({ plz, ort, strasse, houses: hnr ? [hnr] : [] });
+  }
+  return out;
+}
+
 /** Manueller Fallback: CSV-/GZ-Datei vom Gerät wählen und lokal speichern. */
 export async function loadManualFile(file: File): Promise<{ entries: AdressEntry[]; persisted: boolean; lines: number }> {
   const text = await blobToCsvText(file, file.name);

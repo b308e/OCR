@@ -31,6 +31,11 @@ Nachbar-PLZ — das ist gewollt und nützlich an Landesgrenzen).
 Größenordnung nur-Adressen BW: ca. 2–2,8 Mio. Datensätze, als CSV ca. 110–160 MB,
 gzip ca. 30–45 MB (gesamt, aufgeteilt s. u.).
 
+Stand der letzten Erzeugung (Extract vom 26.12.2026, erzeugt am 27.12.2026):
+**2.554.653 Adressen** (257.523 Objekte ohne ermittelbare PLZ verworfen;
+Koordinaten liegen für die Adress-Knoten vor, bei Gebäude-Wegen aus der
+Vereinfachung leer) in **121 PLZ-Dateien**, gesamt **9,4 MiB** gzip.
+
 ## Dateiformat (Ablage neben der App)
 
 Pro PLZ-Bereich (erste 3 PLZ-Stellen) eine gzip-komprimierte CSV-Datei:
@@ -118,8 +123,8 @@ Einmalig bzw. bei Aktualisierung (z. B. vierteljährlich) ausführen:
    files = {}
    for r in rows: files.setdefault(r[0][:3], []).append(r)
    for prefix, data in sorted(files.items()):
-       buf = io.StringIO()
-       csv.writer(buf, delimiter=';').writerows(data)
+       buf = io.StringIO(newline='')
+       csv.writer(buf, delimiter=';', lineterminator='\n').writerows(data)
        with gzip.open(os.path.join(OUT, f'bw-{prefix}.csv.gz'), 'wt', encoding='utf-8') as f:
            f.write(buf.getvalue())
    print(f'{len(rows)} Adressen in {len(files)} PLZ-Dateien')

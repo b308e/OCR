@@ -3,12 +3,13 @@ import './index.css';
 import {
   ScanLine, Camera, FileText, CheckCircle2, AlertTriangle, XCircle, Info,
   Save, Trash2, Search, Download, BookOpen, ClipboardList, FlaskConical,
-  PenLine, RefreshCw, Ruler, Mail, Layers, Eye, Database,
+  PenLine, RefreshCw, Ruler, Mail, Layers, Eye, Database, MapPin, BarChart3, QrCode,
 } from 'lucide-react';
 import {
-  extractPlz, loadCachedEntries, loadManualFile, loadPrefix,
+  extractPlz, loadCachedEntries, loadManualFile, loadPrefix, nominatimFallback,
   type AdressEntry,
 } from './adressDB';
+import QRCode from 'react-qr-code';
 
 /* ================= Verzeichnis & Parser (bestehend, erweitert) ================= */
 
@@ -546,6 +547,110 @@ async function createRecord(collection: string, value: Record<string, unknown>, 
 }
 const newKey = () => `k-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
+/* Lernende Aliase: wiederholte Straßen-Korrekturen (roh -> richtig) zählen und ab 2x vorschlagen. */
+interface AliasSuggestion { raw: string; canonical: string; plz: string; count: number; rejected?: boolean }
+function loadAliasSuggestions(): AliasSuggestion[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(`${LS_PREFIX}alias-vorschlaege`) ?? '[]') as AliasSuggestion[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
+}
+function storeAliasSuggestions(list: AliasSuggestion[]) {
+  try { localStorage.setItem(`${LS_PREFIX}alias-vorschlaege`, JSON.stringify(list)); } catch { /* ignore */ }
+}
+
+/* QR-Transfer: ein Fall (ohne Foto/Rohtext) als Link im QR-Code.
+   Scannen öffnet die App mit #/transfer/<base64url> und importiert den Fall dort. */
+function truncStr(v: unknown, max: number): string {
+  return typeof v === 'string' ? v.slice(0, max) : '';
+}
+function strArray(v: unknown, maxItems: number, maxLen: number): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, maxItems).map((x) => x.slice(0, maxLen)) : [];
+}
+function b64urlEncode(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64urlDecode(b64: string): string {
+  const padded = b64.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64.length % 4)) % 4);
+  const bin = atob(padded);
+  const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+function makeTransferUrl(value: Record<string, unknown>): { url: string } | { error: string } {
+  const k = (value.korrigiert ?? {}) as Record<string, unknown>;
+  const payload = {
+    v: 1,
+    zeit: truncStr(value.zeit, 40),
+    korrigiert: {
+      name: truncStr(k.name, 120), co: truncStr(k.co, 120), strasse: truncStr(k.strasse, 120),
+      hausnr: truncStr(k.hausnr, 20), zusatz: truncStr(k.zusatz, 40), postfach: truncStr(k.postfach, 40),
+      plz: truncStr(k.plz, 10), ort: truncStr(k.ort, 80), land: truncStr(k.land, 40),
+    },
+    entscheidung: truncStr(value.entscheidung, 20),
+    notiz: truncStr(value.notiz, 240),
+    parserStatus: truncStr(value.parserStatus, 12),
+    fehlerklassen: strArray(value.fehlerklassen, 20, 60),
+    engine: truncStr(value.engine, 20),
+    formatBestaetigt: truncStr(value.formatBestaetigt, 40),
+    stoerungen: strArray(value.stoerungen, 12, 30),
+  };
+  const encoded = b64urlEncode(JSON.stringify(payload));
+  if (encoded.length > 1800) {
+    return { error: 'Fall ist für einen QR-Code zu groß (v. a. Notiz kürzen) – für große Mengen JSON-Export nutzen.' };
+  }
+  return { url: `${window.location.origin}${import.meta.env.BASE_URL}#/transfer/${encoded}` };
+}
+function parseTransferHash(hash: string): Record<string, unknown> | null {
+  const m = hash.match(/^#\/transfer\/([A-Za-z0-9_-]+)$/);
+  if (!m) return null;
+  try {
+    const parsed = JSON.parse(b64urlDecode(m[1])) as unknown;
+    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
+  } catch { return null; }
+}
+function importedCaseValue(p: Record<string, unknown>): Record<string, unknown> {
+  const k = (p.korrigiert ?? {}) as Record<string, unknown>;
+  const status = truncStr(p.parserStatus, 12);
+  const entscheidung = truncStr(p.entscheidung, 20);
+  return {
+    zeit: truncStr(p.zeit, 40) || new Date().toISOString(),
+    formatGeschaetzt: '', formatProzent: null, formatBestaetigt: truncStr(p.formatBestaetigt, 40),
+    ausrichtung: '', fensterbrief: 'unsicher', adressblockLage: '',
+    engine: truncStr(p.engine, 20) || 'manuell',
+    ocrRohtext: '— per QR-Code übertragen (ohne Foto) —',
+    wortKonfidenzen: [],
+    parserStatus: status === 'AUTO' || status === 'VORSCHLAG' || status === 'UNKLAR' ? status : 'UNKLAR',
+    parserProzent: null,
+    parserGrund: 'Per QR-Code übertragen.',
+    fehlerklassen: strArray(p.fehlerklassen, 20, 60),
+    parserFelder: [],
+    korrigiert: {
+      name: truncStr(k.name, 120), co: truncStr(k.co, 120), strasse: truncStr(k.strasse, 120),
+      hausnr: truncStr(k.hausnr, 20), zusatz: truncStr(k.zusatz, 40), postfach: truncStr(k.postfach, 40),
+      plz: truncStr(k.plz, 10), ort: truncStr(k.ort, 80), land: truncStr(k.land, 40),
+    },
+    entscheidung: entscheidung === 'richtig' || entscheidung === 'falsch' ? entscheidung : 'unklar',
+    stoerungen: strArray(p.stoerungen, 12, 30),
+    notiz: truncStr(p.notiz, 240),
+    bildGespeichert: false,
+    bildDataUrl: undefined,
+    qrUebertragung: true,
+  };
+}
+
+/** Google-Maps-Link aus den korrigierten Adressfeldern (Punkt 1 der Feature-Auswahl). */
+function googleMapsUrl(c: Corrected): string | null {
+  const query = [c.strasse, c.hausnr, c.zusatz, c.plz, c.ort, c.land || 'Deutschland']
+    .map((s) => (s ?? '').trim()).filter(Boolean).join(' ');
+  if (!query) return null;
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+}
+
 /* ================= UI-Bausteine ================= */
 
 const STATUS_STYLE: Record<Status, { bg: string; fg: string; bar: string; icon: typeof CheckCircle2 }> = {
@@ -656,9 +761,104 @@ async function loadHtmlImage(file: File): Promise<HTMLImageElement> {
   }
 }
 
-async function makeCrop(file: File, position: string): Promise<{ blob: Blob; dataUrl: string; thumbDataUrl: string; width: number; height: number }> {
-  const img = await loadHtmlImage(file);
+type PreprocessMode = 'original' | 'grau' | 'kontrast' | 'binar';
+interface RectFrac { x: number; y: number; w: number; h: number }
+
+/** Lesebereich: fest nach Lage — oder, falls Umschlag erkannt, relativ zur Umschlagfläche. */
+function effectiveCropFractions(position: string, envelope: RectFrac | null): RectFrac {
   const f = cropFractions(position);
+  if (!envelope) return f;
+  return {
+    x: envelope.x + f.x * envelope.w,
+    y: envelope.y + f.y * envelope.h,
+    w: f.w * envelope.w,
+    h: f.h * envelope.h,
+  };
+}
+
+function otsuThreshold(gray: Uint8Array): number {
+  const hist = new Array<number>(256).fill(0);
+  for (const g of gray) hist[g] += 1;
+  const total = gray.length;
+  let sum = 0;
+  for (let i = 0; i < 256; i += 1) sum += i * hist[i];
+  let sumB = 0; let wB = 0; let best = -1; let threshold = 128;
+  for (let t = 0; t < 256; t += 1) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sum - sumB) / wF;
+    const between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > best) { best = between; threshold = t; }
+  }
+  return threshold;
+}
+
+/** Helles zusammenhängendes Objekt (Briefumschlag) im verkleinerten Foto finden. */
+async function detectEnvelope(file: File): Promise<RectFrac | null> {
+  const img = await loadHtmlImage(file);
+  const scale = Math.min(1, 180 / Math.max(1, img.naturalWidth, img.naturalHeight));
+  const w = Math.max(8, Math.round(img.naturalWidth * scale));
+  const h = Math.max(8, Math.round(img.naturalHeight * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(img, 0, 0, w, h);
+  const data = ctx.getImageData(0, 0, w, h).data;
+  const gray = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i += 1) {
+    gray[i] = Math.round(0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2]);
+  }
+  const thr = otsuThreshold(gray);
+  const bright = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i += 1) bright[i] = gray[i] > thr ? 1 : 0;
+  const seen = new Uint8Array(w * h);
+  let best: { area: number; x0: number; y0: number; x1: number; y1: number } | null = null;
+  for (let start = 0; start < w * h; start += 1) {
+    if (!bright[start] || seen[start]) continue;
+    let area = 0; let x0 = w; let y0 = h; let x1 = 0; let y1 = 0;
+    const stack = [start];
+    seen[start] = 1;
+    while (stack.length > 0) {
+      const idx = stack.pop() as number;
+      const px = idx % w; const py = Math.floor(idx / w);
+      area += 1;
+      if (px < x0) x0 = px; if (px > x1) x1 = px;
+      if (py < y0) y0 = py; if (py > y1) y1 = py;
+      const neighbours = [idx - 1, idx + 1, idx - w, idx + w];
+      for (const nb of neighbours) {
+        if (nb < 0 || nb >= w * h || seen[nb] || !bright[nb]) continue;
+        if ((nb === idx - 1 || nb === idx + 1) && Math.floor(nb / w) !== py) continue;
+        seen[nb] = 1;
+        stack.push(nb);
+      }
+    }
+    if (!best || area > best.area) best = { area, x0, y0, x1, y1 };
+  }
+  if (!best || best.area < w * h * 0.12) return null;
+  const bw = (best.x1 - best.x0 + 1) / w;
+  const bh = (best.y1 - best.y0 + 1) / h;
+  if (bw < 0.4 || bh < 0.25) return null;
+  const padX = bw * 0.02; const padY = bh * 0.02;
+  return {
+    x: Math.max(0, best.x0 / w - padX),
+    y: Math.max(0, best.y0 / h - padY),
+    w: Math.min(1 - Math.max(0, best.x0 / w - padX), bw + padX * 2),
+    h: Math.min(1 - Math.max(0, best.y0 / h - padY), bh + padY * 2),
+  };
+}
+
+async function makeCrop(
+  file: File,
+  position: string,
+  opts: { mode?: PreprocessMode; envelope?: RectFrac | null } = {},
+): Promise<{ blob: Blob; dataUrl: string; thumbDataUrl: string; width: number; height: number }> {
+  const img = await loadHtmlImage(file);
+  const f = effectiveCropFractions(position, opts.envelope ?? null);
   const sx = Math.round(img.naturalWidth * f.x);
   const sy = Math.round(img.naturalHeight * f.y);
   const sw = Math.round(img.naturalWidth * f.w);
@@ -670,15 +870,26 @@ async function makeCrop(file: File, position: string): Promise<{ blob: Blob; dat
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas nicht verfügbar.');
   ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  for (let i = 0; i < pixels.data.length; i += 4) {
-    const gray = 0.299 * pixels.data[i] + 0.587 * pixels.data[i + 1] + 0.114 * pixels.data[i + 2];
-    const contrast = Math.max(0, Math.min(255, (gray - 128) * 1.35 + 128));
-    pixels.data[i] = contrast;
-    pixels.data[i + 1] = contrast;
-    pixels.data[i + 2] = contrast;
+  const mode = opts.mode ?? 'kontrast';
+  if (mode !== 'original') {
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const count = canvas.width * canvas.height;
+    const grays = new Uint8Array(count);
+    for (let i = 0; i < count; i += 1) {
+      grays[i] = Math.round(0.299 * pixels.data[i * 4] + 0.587 * pixels.data[i * 4 + 1] + 0.114 * pixels.data[i * 4 + 2]);
+    }
+    const thr = mode === 'binar' ? otsuThreshold(grays) : 0;
+    for (let i = 0; i < count; i += 1) {
+      let v: number;
+      if (mode === 'grau') v = grays[i];
+      else if (mode === 'binar') v = grays[i] > thr ? 255 : 0;
+      else v = Math.max(0, Math.min(255, (grays[i] - 128) * 1.35 + 128)); // kontrast (bisheriger Standard)
+      pixels.data[i * 4] = v;
+      pixels.data[i * 4 + 1] = v;
+      pixels.data[i * 4 + 2] = v;
+    }
+    ctx.putImageData(pixels, 0, 0);
   }
-  ctx.putImageData(pixels, 0, 0);
   const blob = await new Promise<Blob>((resolve, reject) =>
     canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Zuschnitt konnte nicht erzeugt werden.'))), 'image/png'));
 
@@ -716,6 +927,20 @@ export default function App() {
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrStatus, setOcrStatus] = useState('');
   const [testOpts, setTestOpts] = useState<ParseOpts>({});
+  // Bildverarbeitung & Ablauf (Auswahl in der App, wird lokal gespeichert)
+  const [preprocess, setPreprocess] = useState<PreprocessMode>(() => {
+    const v = localStorage.getItem(`${LS_PREFIX}preprocess`);
+    return v === 'original' || v === 'grau' || v === 'binar' ? v : 'kontrast';
+  });
+  const [cropMode, setCropMode] = useState<'fest' | 'auto'>(() =>
+    localStorage.getItem(`${LS_PREFIX}cropmode`) === 'auto' ? 'auto' : 'fest');
+  const [envelope, setEnvelope] = useState<RectFrac | null>(null);
+  const [seriesMode, setSeriesMode] = useState(() =>
+    localStorage.getItem(`${LS_PREFIX}seriesmode`) === '1');
+  const [seriesCount, setSeriesCount] = useState(0);
+  useEffect(() => { localStorage.setItem(`${LS_PREFIX}preprocess`, preprocess); }, [preprocess]);
+  useEffect(() => { localStorage.setItem(`${LS_PREFIX}cropmode`, cropMode); }, [cropMode]);
+  useEffect(() => { localStorage.setItem(`${LS_PREFIX}seriesmode`, seriesMode ? '1' : '0'); }, [seriesMode]);
   const [widthMm, setWidthMm] = useState('');
   const [heightMm, setHeightMm] = useState('');
   const [ratioPreset, setRatioPreset] = useState('');
@@ -752,6 +977,9 @@ export default function App() {
     'BW-Adressdaten werden bei der ersten PLZ automatisch geladen (siehe unten).',
   );
   const osmLoadedRef = useRef<Set<string>>(new Set());
+  const [aliasSuggestions, setAliasSuggestions] = useState<AliasSuggestion[]>(() => loadAliasSuggestions());
+  const [qrState, setQrState] = useState<{ id: string; url?: string; error?: string } | null>(null);
+  const [transferMsg, setTransferMsg] = useState<string | null>(null);
 
   const [activeTest, setActiveTest] = useState<CaseDef>(TEST_CASES[0]);
 
@@ -782,6 +1010,27 @@ export default function App() {
         }
       } catch { /* ohne Cache: automatisches Laden beim ersten Abgleich */ }
     })();
+  }, []);
+
+  // QR-Transfer-Empfang: #/transfer/<payload> importieren, dann Hash entfernen
+  useEffect(() => {
+    const parsed = parseTransferHash(window.location.hash);
+    if (!parsed) return;
+    (async () => {
+      try {
+        await createRecord('faelle', importedCaseValue(parsed), newKey());
+        await reloadCases();
+        setCasesLoading(false);
+        setTransferMsg('Fall per QR-Code übernommen (ohne Foto). Er steht jetzt unter „Gesammelte Fälle“.');
+        setTab('faelle');
+      } catch {
+        setTransferMsg('QR-Übertragung konnte nicht importiert werden (ungültiger Inhalt).');
+        setTab('faelle');
+      } finally {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const { directory, aliases } = useMemo(() => {
@@ -845,6 +1094,19 @@ export default function App() {
       );
       return entries;
     } catch (e) {
+      // Keine BW-Datei für diese PLZ (z. B. außerhalb Baden-Württembergs):
+      // einmalig Nominatim (OSM online) als Fallback fragen.
+      try {
+        const online = await nominatimFallback(text);
+        if (online.length > 0) {
+          setOsmEntries((prev) => [...prev, ...online]);
+          setOsmStatus(
+            `Keine BW-Adressdatei für PLZ ${plz} – ${online.length} Treffer von Nominatim (OSM online). ` +
+            '© OpenStreetMap-Mitwirkende (ODbL).',
+          );
+          return online;
+        }
+      } catch { /* Fallback fehlgeschlagen: unten Fehlermeldung zeigen */ }
       osmLoadedRef.current.delete(key);
       setOsmStatus(
         `BW-Adressdaten nicht geladen: ${e instanceof Error ? e.message : String(e)}`,
@@ -877,7 +1139,14 @@ export default function App() {
     setOcrWords([]);
     setEngineMsg(null);
     try {
-      const crop = await makeCrop(file, position);
+      let env: RectFrac | null = null;
+      if (cropMode === 'auto') {
+        env = await detectEnvelope(file).catch(() => null);
+        setEnvelope(env);
+      } else {
+        setEnvelope(null);
+      }
+      const crop = await makeCrop(file, position, { mode: preprocess, envelope: env });
       setPhotoThumb(crop.thumbDataUrl);
       const aspect = crop.width / Math.max(1, crop.height);
       setRatioPreset(aspect.toFixed(3));
@@ -886,7 +1155,13 @@ export default function App() {
       setHeightMm('');
       setFormatTouched(false);
       if (engine === 'manuell') setEngine('tesseract');
-      setOcrStatus(`Foto geladen: ${crop.width}×${crop.height}, Seitenverhältnis ${aspect.toFixed(2)}:1. Jetzt OCR versuchen.`);
+      setOcrStatus(
+        `Foto geladen: ${crop.width}×${crop.height}, Seitenverhältnis ${aspect.toFixed(2)}:1. ` +
+        (cropMode === 'auto'
+          ? env ? 'Umschlag automatisch erkannt – Lesebereich relativ zum Umschlag. Jetzt OCR versuchen.'
+                : 'Kein Umschlag sicher erkannt – fester Lesebereich wird verwendet. Jetzt OCR versuchen.'
+          : 'Jetzt OCR versuchen.'),
+      );
     } catch (e) {
       setEngineMsg(`Foto konnte nicht gelesen werden: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -905,7 +1180,7 @@ export default function App() {
     setOcrBusy(true);
     setEngineMsg(null);
     try {
-      const crop = await makeCrop(photoFile, position);
+      const crop = await makeCrop(photoFile, position, { mode: preprocess, envelope });
       setPhotoThumb(crop.thumbDataUrl);
       let text = '';
       let foundWords: OcrWord[] = [];
@@ -969,6 +1244,10 @@ export default function App() {
       fensterbrief: windowEnv,
       adressblockLage: position,
       engine,
+      bildvorverarbeitung: preprocess,
+      zuschnittModus: cropMode,
+      umschlagErkannt: Boolean(envelope),
+      serie: seriesMode,
       ocrRohtext: rawText,
       wortKonfidenzen: ocrWords,
       parserStatus: result.overall,
@@ -989,7 +1268,62 @@ export default function App() {
       await createRecord('faelle', value, saveKey.current);
       saveKey.current = newKey();
       await reloadCases();
-      setSaveMsg({ ok: true, text: 'Fall gespeichert. Er steht jetzt unter „Gesammelte Fälle“.' });
+
+      // Lernender Alias: Roh-Schreibweise aus der Parser-Notiz vs. deine Korrektur
+      let aliasNote = '';
+      const streetField = result.fields.find((f) => f.key === 'strasse');
+      const rawStreet = streetField?.note.match(/„([^“]+)“/)?.[1]?.trim();
+      const fold = (s: string) => foldPhrase(s).join(' ');
+      if (
+        rawStreet && corrected.strasse && streetField
+        && fold(rawStreet) !== fold(corrected.strasse)
+        && fold(corrected.strasse) !== fold(streetField.value)
+        && !aliases.some((a) => a.phrase.join(' ') === fold(rawStreet) && fold(a.target) === fold(corrected.strasse))
+      ) {
+        const list = loadAliasSuggestions();
+        const hit = list.find(
+          (s) => fold(s.raw) === fold(rawStreet) && fold(s.canonical) === fold(corrected.strasse),
+        );
+        if (hit) hit.count += 1;
+        else list.push({ raw: rawStreet, canonical: corrected.strasse, plz: corrected.plz, count: 1 });
+        storeAliasSuggestions(list);
+        setAliasSuggestions(list);
+        const now = list.find(
+          (s) => fold(s.raw) === fold(rawStreet) && fold(s.canonical) === fold(corrected.strasse),
+        );
+        if (now && now.count >= 2 && !now.rejected) {
+          aliasNote = ` Lern-Alias erkannt: „${rawStreet}“ → „${corrected.strasse}“ – Vorschlag im Verzeichnis prüfen.`;
+        }
+      }
+
+      if (seriesMode) {
+        const nr = seriesCount + 1;
+        setSeriesCount(nr);
+        setRawText('');
+        setCorrected(EMPTY_CORRECTED);
+        setDecision('unklar');
+        setNote('');
+        setTags([]);
+        setPhotoFile(null);
+        setPhotoUrl('');
+        setPhotoThumb('');
+        setOcrWords([]);
+        setTestOpts({});
+        setWidthMm('');
+        setHeightMm('');
+        setRatioPreset('');
+        setFormatTouched(false);
+        setEnvelope(null);
+        setSaveMsg(null);
+        setEngineMsg(null);
+        setOcrStatus(`Serie: Brief #${nr} gespeichert. Jetzt den nächsten Brief fotografieren.${aliasNote}`);
+        setTab('erfassen');
+      } else {
+        setSaveMsg({
+          ok: true,
+          text: `Fall gespeichert. Er steht jetzt unter „Gesammelte Fälle“.${aliasNote}`,
+        });
+      }
     } catch (e) {
       setSaveMsg({
         ok: false,
@@ -1115,6 +1449,28 @@ export default function App() {
     setBusy(false);
   };
 
+  const acceptAliasSuggestion = async (s: AliasSuggestion) => {
+    try {
+      await createRecord('verzeichnis', {
+        kind: 'alias', plz: s.plz, alias: s.raw, canonical: s.canonical,
+      }, newKey());
+      await reloadDirectory();
+    } catch { /* Vorschlag bleibt sichtbar, erneuter Versuch möglich */ }
+    const list = loadAliasSuggestions().filter(
+      (x) => !(x.raw === s.raw && x.canonical === s.canonical && x.plz === s.plz),
+    );
+    storeAliasSuggestions(list);
+    setAliasSuggestions(list);
+  };
+
+  const rejectAliasSuggestion = (s: AliasSuggestion) => {
+    const list = loadAliasSuggestions().map(
+      (x) => (x.raw === s.raw && x.canonical === s.canonical && x.plz === s.plz ? { ...x, rejected: true } : x),
+    );
+    storeAliasSuggestions(list);
+    setAliasSuggestions(list);
+  };
+
   const onOsmFile = async (file: File | null) => {
     if (!file) return;
     setOsmStatus(`Adressdatei „${file.name}“ wird eingelesen …`);
@@ -1130,6 +1486,30 @@ export default function App() {
       setOsmStatus(`Adressdatei nicht eingelesen: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
+
+  const stats = useMemo(() => {
+    const byStatus: Record<string, number> = {};
+    const byDecision: Record<string, number> = {};
+    const byEngine: Record<string, number> = {};
+    const errors = new Map<string, number>();
+    for (const rec of cases) {
+      const v = rec.value as {
+        parserStatus?: string; entscheidung?: string; engine?: string; fehlerklassen?: string[];
+      };
+      const st = String(v.parserStatus ?? '—');
+      byStatus[st] = (byStatus[st] ?? 0) + 1;
+      const de = String(v.entscheidung ?? '—');
+      byDecision[de] = (byDecision[de] ?? 0) + 1;
+      const en = String(v.engine ?? '—');
+      byEngine[en] = (byEngine[en] ?? 0) + 1;
+      for (const e of v.fehlerklassen ?? []) errors.set(e, (errors.get(e) ?? 0) + 1);
+    }
+    return {
+      total: cases.length,
+      byStatus, byDecision, byEngine,
+      topErrors: [...errors.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+    };
+  }, [cases]);
 
   const words = rawText.split(/\s+/).filter(Boolean);
   const knownWords = useMemo(() => {
@@ -1218,9 +1598,20 @@ export default function App() {
                   <div className="pointer-events-none absolute border-4" style={{ left: '2%', top: '3%', width: '34%', height: '24%', borderColor: 'var(--red)', background: 'rgba(207,31,31,.10)' }}>
                     <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--red)' }}>Absender / Störung</span>
                   </div>
+                  {cropMode === 'auto' && envelope && (
+                    <div className="pointer-events-none absolute border-4 border-dashed" style={{
+                      left: `${envelope.x * 100}%`, top: `${envelope.y * 100}%`,
+                      width: `${envelope.w * 100}%`, height: `${envelope.h * 100}%`,
+                      borderColor: 'var(--blue)',
+                    }}>
+                      <span className="absolute bottom-1 right-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--blue-deep)' }}>Umschlag erkannt</span>
+                    </div>
+                  )}
                   <div className="pointer-events-none absolute border-4" style={{
-                    left: `${cropFractions(position).x * 100}%`, top: `${cropFractions(position).y * 100}%`,
-                    width: `${cropFractions(position).w * 100}%`, height: `${cropFractions(position).h * 100}%`,
+                    left: `${effectiveCropFractions(position, cropMode === 'auto' ? envelope : null).x * 100}%`,
+                    top: `${effectiveCropFractions(position, cropMode === 'auto' ? envelope : null).y * 100}%`,
+                    width: `${effectiveCropFractions(position, cropMode === 'auto' ? envelope : null).w * 100}%`,
+                    height: `${effectiveCropFractions(position, cropMode === 'auto' ? envelope : null).h * 100}%`,
                     borderColor: 'var(--green)', background: 'rgba(10,125,66,.08)',
                   }}>
                     <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--green)' }}>Empfänger lesen</span>
@@ -1249,6 +1640,37 @@ export default function App() {
                     { v: 'trocr', label: 'TrOCR Handschrift (experimentell)' },
                   ]}
                 />
+              </div>
+              <div className="mt-3">
+                <Chips
+                  label="Bildvorverarbeitung vor OCR"
+                  value={preprocess}
+                  onChange={(v) => setPreprocess(v as PreprocessMode)}
+                  options={[
+                    { v: 'original', label: 'Original' },
+                    { v: 'grau', label: 'Graustufen' },
+                    { v: 'kontrast', label: 'Kontrast (Standard)' },
+                    { v: 'binar', label: 'Schwarz-Weiß' },
+                  ]}
+                />
+                <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                  Empfehlung: Druckschrift → Kontrast oder Schwarz-Weiß; Handschrift/TrOCR → Graustufen oder Original.
+                </p>
+              </div>
+              <div className="mt-3">
+                <Chips
+                  label="Zuschnitt"
+                  value={cropMode}
+                  onChange={(v) => { setCropMode(v as 'fest' | 'auto'); setEnvelope(null); }}
+                  options={[
+                    { v: 'fest', label: 'Fest nach Lage (unten)' },
+                    { v: 'auto', label: 'Umschlag automatisch erkennen' },
+                  ]}
+                />
+                <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                  Automatisch sucht den hellen Umschlag im Foto und legt den Lesebereich relativ dazu –
+                  die Lage-Auswahl unten bleibt trotzdem maßgeblich. Ohne sicheren Treffer gilt automatisch „fest“.
+                </p>
               </div>
               <button
                 type="button" disabled={ocrBusy} onClick={() => void tryEngine()}
@@ -1548,10 +1970,28 @@ export default function App() {
                 Das verkleinerte Foto wird lokal im Browser mitgespeichert, damit OCR-Fehler später
                 nachvollziehbar bleiben. Export nur manuell. Bei echten Kundendaten Firmenregeln beachten.
               </p>
+              {googleMapsUrl(corrected) && (
+                <a href={googleMapsUrl(corrected) as string} target="_blank" rel="noreferrer"
+                  className="mt-3 flex min-h-[52px] w-full items-center justify-center gap-2 rounded-2xl border text-[15px] font-extrabold"
+                  style={{ borderColor: 'var(--line)', color: 'var(--blue)', background: 'var(--surface)' }}>
+                  <MapPin size={18} aria-hidden /> Adresse auf Google Maps prüfen
+                </a>
+              )}
+              <p className="mt-4 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                Ablauf nach dem Speichern
+              </p>
+              <div className="mt-1.5">
+                <Chips label="Ablauf nach Speichern" value={seriesMode ? 'serie' : 'einzeln'}
+                  onChange={(v) => { setSeriesMode(v === 'serie'); if (v !== 'serie') setSeriesCount(0); }}
+                  options={[
+                    { v: 'einzeln', label: 'Einzeln (wie bisher)' },
+                    { v: 'serie', label: `Serie – danach direkt nächster Brief${seriesCount > 0 ? ` (#${seriesCount + 1})` : ''}` },
+                  ]} />
+              </div>
               <button type="button" onClick={saveCase} disabled={saving}
                 className="mt-3 flex min-h-[60px] w-full items-center justify-center gap-2 rounded-2xl text-[17px] font-extrabold text-white shadow-md disabled:opacity-60"
                 style={{ background: 'linear-gradient(90deg, var(--green), #0a9d52)' }}>
-                <Save size={21} aria-hidden /> {saving ? 'Speichere …' : 'Fall speichern'}
+                <Save size={21} aria-hidden /> {saving ? 'Speichere …' : seriesMode ? `Brief speichern & nächsten erfassen` : 'Fall speichern'}
               </button>
               {saveMsg && (
                 <p className="fade-up mt-3 flex items-start gap-2 rounded-xl p-3 text-[14px] font-bold leading-snug" role="status"
@@ -1569,6 +2009,62 @@ export default function App() {
 
         {tab === 'faelle' && (
           <div className="mt-3 space-y-4">
+            {transferMsg && (
+              <p className="fade-up flex items-start gap-2 rounded-xl p-3 text-[14px] font-bold leading-snug" role="status"
+                style={{ background: 'var(--green-bg)', color: 'var(--green)' }}>
+                <CheckCircle2 size={18} className="mt-px shrink-0" aria-hidden /> {transferMsg}
+              </p>
+            )}
+            <section className="rounded-2xl border bg-white p-4" style={{ borderColor: 'var(--line)' }} aria-label="Statistik">
+              <SectionTitle icon={<BarChart3 size={20} aria-hidden />}>Statistik der gespeicherten Fälle</SectionTitle>
+              {stats.total === 0 ? (
+                <p className="mt-2 text-[14px]" style={{ color: 'var(--muted)' }}>
+                  Noch keine Fälle gespeichert — die Statistik füllt sich mit jedem erfassten Brief.
+                </p>
+              ) : (
+                <>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {(
+                      [
+                        ['AUTO', 'var(--green-bg)', 'var(--green)'],
+                        ['VORSCHLAG', 'var(--amber-bg)', 'var(--amber)'],
+                        ['UNKLAR', 'var(--red-bg)', 'var(--red)'],
+                      ] as const
+                    ).map(([label, bg, fg]) => (
+                      <span key={label} className="rounded-xl px-3 py-2 text-[14px] font-extrabold"
+                        style={{ background: bg, color: fg }}>
+                        {label}: {stats.byStatus[label] ?? 0} ({Math.round(((stats.byStatus[label] ?? 0) / stats.total) * 100)} %)
+                      </span>
+                    ))}
+                    <span className="rounded-xl px-3 py-2 text-[14px] font-extrabold" style={{ background: 'var(--blue-soft)', color: 'var(--blue-deep)' }}>
+                      gesamt: {stats.total}
+                    </span>
+                  </div>
+                  <p className="mt-3 text-[13px] leading-snug" style={{ color: 'var(--muted)' }}>
+                    Entscheidung: {Object.entries(stats.byDecision).map(([k, v]) => `${k} ${v}`).join(' · ') || '—'}
+                    {'  |  '}Engine: {Object.entries(stats.byEngine).map(([k, v]) => `${k} ${v}`).join(' · ') || '—'}
+                  </p>
+                  <p className="mt-3 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>
+                    Häufigste Fehlerklassen (hier klemmt der Parser am oftsten)
+                  </p>
+                  {stats.topErrors.length === 0 ? (
+                    <p className="mt-1 text-[14px]">Keine Fehlerklassen aufgezeichnet.</p>
+                  ) : (
+                    <ul className="mt-1.5 space-y-1.5">
+                      {stats.topErrors.map(([name, count]) => (
+                        <li key={name} className="flex items-center gap-2 text-[14px]">
+                          <span className="min-w-0 font-semibold [overflow-wrap:anywhere]">{name}</span>
+                          <span className="ml-auto flex items-center gap-2">
+                            <span className="h-2.5 rounded-full" style={{ width: `${Math.max(8, Math.round((count / stats.total) * 160))}px`, background: 'var(--amber-solid)' }} />
+                            <span className="font-mono2 font-bold">{count}×</span>
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              )}
+            </section>
             <section className="rounded-2xl border bg-white p-4" style={{ borderColor: 'var(--line)' }} aria-label="Fallliste">
               <div className="flex flex-wrap items-center gap-2">
                 <SectionTitle icon={<ClipboardList size={20} aria-hidden />}>
@@ -1651,12 +2147,42 @@ export default function App() {
                           style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
                           <Eye size={16} aria-hidden /> {openCase?.id === c.id ? 'Schließen' : 'Fall öffnen'}
                         </button>
+                        <button type="button" onClick={() => {
+                            if (qrState?.id === c.id) { setQrState(null); return; }
+                            const made = makeTransferUrl(c.value);
+                            setQrState('error' in made ? { id: c.id, error: made.error } : { id: c.id, url: made.url });
+                          }}
+                          className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border px-3 text-[14px] font-bold"
+                          style={{ borderColor: 'var(--line)', color: 'var(--blue-deep)' }}>
+                          <QrCode size={16} aria-hidden /> QR
+                        </button>
                         <button type="button" onClick={() => deleteCase(c)} disabled={busy}
                           className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border px-4 text-[14px] font-bold disabled:opacity-50"
                           style={{ borderColor: 'var(--line)', color: 'var(--red)' }}>
                           <Trash2 size={16} aria-hidden /> Löschen
                         </button>
                       </div>
+                      {qrState?.id === c.id && (
+                        <div className="fade-up mt-2 rounded-xl p-3 text-center" style={{ background: 'var(--bg)' }} role="status">
+                          {qrState.error ? (
+                            <p className="text-[14px] font-bold leading-snug" style={{ color: 'var(--red)' }}>{qrState.error}</p>
+                          ) : qrState.url ? (
+                            <>
+                              <div className="mx-auto w-fit bg-white p-3 rounded-xl" >
+                                <QRCode value={qrState.url} size={210} />
+                              </div>
+                              <p className="mt-2 text-[13px] leading-snug" style={{ color: 'var(--muted)' }}>
+                                Mit der Kamera des anderen Geräts scannen – die App öffnet sich dort
+                                und übernimmt diesen Fall (ohne Foto und Rohtext). Der Link steht
+                                auch unten, falls Scannen nicht geht.
+                              </p>
+                              <p className="font-mono2 mt-1 text-[11px] [overflow-wrap:anywhere]" style={{ color: 'var(--muted)' }}>
+                                {qrState.url}
+                              </p>
+                            </>
+                          ) : null}
+                        </div>
+                      )}
                       {openCase?.id === c.id && (
                         <pre className="font-mono2 fade-up mt-2 max-h-80 overflow-auto whitespace-pre-wrap rounded-xl p-3 text-[12px] leading-relaxed [overflow-wrap:anywhere]"
                           style={{ background: 'var(--bg)' }}>
@@ -1780,6 +2306,34 @@ export default function App() {
                   </a> (ODbL).
                 </p>
               </div>
+              {aliasSuggestions.filter((s) => s.count >= 2 && !s.rejected).length > 0 && (
+                <div className="mt-3 rounded-xl p-3" style={{ background: 'var(--amber-bg)' }} role="status">
+                  <p className="text-[13px] font-extrabold">Gelernte Alias-Vorschläge</p>
+                  <p className="mt-0.5 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                    Du hast diese Schreibweise mehrfach zur selben Straße korrigiert.
+                  </p>
+                  <ul className="mt-2 space-y-2">
+                    {aliasSuggestions.filter((s) => s.count >= 2 && !s.rejected).map((s) => (
+                      <li key={`${s.plz}-${s.raw}-${s.canonical}`} className="flex flex-wrap items-center gap-2 text-[14px]">
+                        <span className="font-semibold">
+                          „{s.raw}“ → „{s.canonical}“{s.plz ? ` (${s.plz})` : ''} · {s.count}× korrigiert
+                        </span>
+                        <span className="ml-auto flex gap-1.5">
+                          <button type="button" onClick={() => void acceptAliasSuggestion(s)}
+                            className="min-h-[44px] rounded-lg px-3 text-[13px] font-extrabold text-white" style={{ background: 'var(--green)' }}>
+                            Übernehmen
+                          </button>
+                          <button type="button" onClick={() => rejectAliasSuggestion(s)}
+                            className="min-h-[44px] rounded-lg border px-3 text-[13px] font-extrabold"
+                            style={{ borderColor: 'var(--line)', background: '#fff' }}>
+                            Ablehnen
+                          </button>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               <ul className="mt-3 space-y-1.5 text-[14px]">
                 {directory.slice(0, 30).map((e) => (
                   <li key={`${e.plz}-${e.strasse}`} className="flex flex-wrap items-baseline gap-x-2">
