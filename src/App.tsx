@@ -3,8 +3,12 @@ import './index.css';
 import {
   ScanLine, Camera, FileText, CheckCircle2, AlertTriangle, XCircle, Info,
   Save, Trash2, Search, Download, BookOpen, ClipboardList, FlaskConical,
-  PenLine, RefreshCw, Ruler, Mail, Layers, Eye,
+  PenLine, RefreshCw, Ruler, Mail, Layers, Eye, Database,
 } from 'lucide-react';
+import {
+  extractPlz, loadCachedEntries, loadManualFile, loadPrefix,
+  type AdressEntry,
+} from './adressDB';
 
 /* ================= Verzeichnis & Parser (bestehend, erweitert) ================= */
 
@@ -48,6 +52,22 @@ function foldToken(raw: string): string {
   return t;
 }
 const foldPhrase = (s: string) => s.split(/\s+/).filter(Boolean).map(foldToken);
+
+/** Externe Adressdaten (BW/OSM) in ein Verzeichnis einmischen, Hausnummern je Straße vereinen. */
+function mergeEntries(base: DirEntry[], extra: AdressEntry[]): DirEntry[] {
+  const out = base.map((e) => ({ ...e, houses: [...e.houses] }));
+  for (const e of extra) {
+    const existing = out.find(
+      (d) => d.plz === e.plz && foldPhrase(d.strasse).join(' ') === foldPhrase(e.strasse).join(' '),
+    );
+    if (existing) {
+      for (const h of e.houses) if (!existing.houses.includes(h)) existing.houses.push(h);
+    } else {
+      out.push({ plz: e.plz, ort: e.ort, strasse: e.strasse, houses: [...e.houses] });
+    }
+  }
+  return out;
+}
 
 interface Tok { raw: string; norm: string; used: boolean }
 function tokenize(raw: string): Tok[] {
@@ -726,6 +746,12 @@ export default function App() {
   const [dirRecords, setDirRecords] = useState<Rec[]>([]);
   const [csvText, setCsvText] = useState('');
   const [importResult, setImportResult] = useState<string | null>(null);
+  // BW-Adressdatenbank (OSM, lokal): automatisch pro PLZ-Bereich geladen
+  const [osmEntries, setOsmEntries] = useState<AdressEntry[]>([]);
+  const [osmStatus, setOsmStatus] = useState<string | null>(
+    'BW-Adressdaten werden bei der ersten PLZ automatisch geladen (siehe unten).',
+  );
+  const osmLoadedRef = useRef<Set<string>>(new Set());
 
   const [activeTest, setActiveTest] = useState<CaseDef>(TEST_CASES[0]);
 
@@ -744,6 +770,17 @@ export default function App() {
       catch (e) { setCasesError(e instanceof Error ? e.message : String(e)); }
       finally { setCasesLoading(false); }
       try { await reloadDirectory(); } catch { /* Verzeichnis bleibt Startbestand */ }
+      try {
+        const cached = await loadCachedEntries();
+        if (cached.entries.length > 0) {
+          cached.prefixes.forEach((p) => osmLoadedRef.current.add(p));
+          setOsmEntries(cached.entries);
+          setOsmStatus(
+            `Lokale BW-Adressdaten geladen (${cached.prefixes.join(', ')}). ` +
+            'Weitere PLZ-Bereiche werden bei Bedarf automatisch nachgeladen.',
+          );
+        }
+      } catch { /* ohne Cache: automatisches Laden beim ersten Abgleich */ }
     })();
   }, []);
 
@@ -763,8 +800,8 @@ export default function App() {
         }
       }
     }
-    return { directory: dir, aliases: al };
-  }, [dirRecords]);
+    return { directory: mergeEntries(dir, osmEntries), aliases: al };
+  }, [dirRecords, osmEntries]);
 
   const result = useMemo(
     () => parseAddress(rawText, testOpts, directory, aliases),
@@ -790,13 +827,48 @@ export default function App() {
     ? (Number(widthMm) > Number(heightMm) ? 'quer' : Number(widthMm) < Number(heightMm) ? 'hoch' : 'quadratisch')
     : orientation;
 
-  const analyzeText = (text: string) => {
-    setCorrected(correctedFrom(parseAddress(text, testOpts, directory, aliases)));
+  // BW-Adressdaten zur PLZ im Text automatisch (nach)laden; gibt die frisch geladenen Einträge zurück
+  const ensureOsmForText = async (text: string): Promise<AdressEntry[] | null> => {
+    const plz = extractPlz(text);
+    if (!plz) return null;
+    const prefix = plz.slice(0, 3);
+    const key = `bw-${prefix}`;
+    if (osmLoadedRef.current.has(key)) return null;
+    osmLoadedRef.current.add(key); // vor await setzen: keine Doppel-Ladung bei schnellen Tastenschlägen
+    setOsmStatus(`BW-Adressdaten für PLZ ${plz} werden geladen …`);
+    try {
+      const entries = await loadPrefix(prefix);
+      setOsmEntries((prev) => [...prev, ...entries]);
+      setOsmStatus(
+        `BW-Adressdaten ${plz.slice(0, 3)} geladen (${entries.length} Straßenabschnitte). ` +
+        '© OpenStreetMap-Mitwirkende (ODbL).',
+      );
+      return entries;
+    } catch (e) {
+      osmLoadedRef.current.delete(key);
+      setOsmStatus(
+        `BW-Adressdaten nicht geladen: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return null;
+    }
+  };
+
+  // Während des Tippens/OCR: PLZ erkennen und Daten im Hintergrund bereitstellen
+  useEffect(() => {
+    const t = window.setTimeout(() => { void ensureOsmForText(rawText); }, 700);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rawText]);
+
+  const analyzeText = async (text: string) => {
+    const fresh = await ensureOsmForText(text);
+    const dirForParse = fresh ? mergeEntries(directory, fresh) : directory;
+    setCorrected(correctedFrom(parseAddress(text, testOpts, dirForParse, aliases)));
     setSaveMsg(null);
     saveKey.current = newKey();
     setTab('ergebnis');
   };
-  const analyze = () => analyzeText(rawText);
+  const analyze = () => { void analyzeText(rawText); };
 
   const onPhoto = async (file: File | null) => {
     if (!file) return;
@@ -1041,6 +1113,22 @@ export default function App() {
     );
     if (!error) setCsvText('');
     setBusy(false);
+  };
+
+  const onOsmFile = async (file: File | null) => {
+    if (!file) return;
+    setOsmStatus(`Adressdatei „${file.name}“ wird eingelesen …`);
+    try {
+      const { entries, persisted } = await loadManualFile(file);
+      osmLoadedRef.current.add('manual');
+      setOsmEntries((prev) => [...prev, ...entries]);
+      setOsmStatus(
+        `Adressdatei eingelesen: ${entries.length} Straßenabschnitte` +
+        (persisted ? ' (lokal gespeichert, offline verfügbar).' : ' (nur für diese Sitzung im RAM).'),
+      );
+    } catch (e) {
+      setOsmStatus(`Adressdatei nicht eingelesen: ${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   const words = rawText.split(/\s+/).filter(Boolean);
@@ -1669,11 +1757,31 @@ export default function App() {
               <SectionTitle icon={<BookOpen size={20} aria-hidden />}>Verzeichnis + Aliasliste</SectionTitle>
               <p className="mt-2 flex items-start gap-1.5 text-[13px] leading-snug" style={{ color: 'var(--muted)' }}>
                 <Info size={15} className="mt-px shrink-0" aria-hidden />
-                Das Testverzeichnis ist nur Startbestand. Reale Adressen brauchen später das interne
-                Verzeichnis – bis dahin hier per CSV einfügen (wird gespeichert und vom Parser genutzt).
+                Das Testverzeichnis ist nur Startbestand. Zusätzlich werden BW-Adressdaten
+                (OpenStreetMap) automatisch pro PLZ-Bereich geladen und lokal gespeichert –
+                oder hier per CSV einfügen (wird gespeichert und vom Parser genutzt).
               </p>
+              <div className="mt-3 rounded-xl p-3 text-[13px] leading-snug" style={{ background: 'var(--blue-soft)' }} role="status">
+                <p className="flex items-start gap-1.5 font-semibold">
+                  <Database size={15} className="mt-px shrink-0" aria-hidden />
+                  <span>{osmStatus}</span>
+                </p>
+                <label className="mt-2 flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-xl border text-[14px] font-bold"
+                  style={{ borderColor: 'var(--line)', background: 'var(--surface)' }}>
+                  <FileText size={16} aria-hidden /> Adressdatei (.csv/.csv.gz) manuell wählen
+                  <input type="file" accept=".csv,.gz,text/csv" className="sr-only"
+                    onChange={(ev) => { void onOsmFile(ev.target.files?.[0] ?? null); ev.target.value = ''; }} />
+                </label>
+                <p className="mt-1.5" style={{ color: 'var(--muted)' }}>
+                  Normalfall: automatisch. Manuell wählen ist nur Fallback, falls keine Datei
+                  im Ordner „adressen“ neben der App liegt. ©{' '}
+                  <a className="underline" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">
+                    OpenStreetMap-Mitwirkende
+                  </a> (ODbL).
+                </p>
+              </div>
               <ul className="mt-3 space-y-1.5 text-[14px]">
-                {directory.map((e) => (
+                {directory.slice(0, 30).map((e) => (
                   <li key={`${e.plz}-${e.strasse}`} className="flex flex-wrap items-baseline gap-x-2">
                     <span className="font-mono2 font-bold">{e.plz} {e.ort}</span>
                     <span className="font-semibold">{e.strasse}</span>
@@ -1694,6 +1802,12 @@ export default function App() {
                   </li>
                 ))}
               </ul>
+              {directory.length > 30 && (
+                <p className="mt-2 text-[13px]" style={{ color: 'var(--muted)' }}>
+                  + {directory.length - 30} weitere Einträge aus dem Verzeichnis/den BW-Adressdaten
+                  (Anzeige gekürzt, Abgleich nutzt alle).
+                </p>
+              )}
               <label htmlFor="csvimport" className="mt-4 block text-[13px] font-bold">
                 CSV einfügen – eine Zeile je Eintrag
               </label>

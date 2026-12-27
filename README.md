@@ -62,7 +62,7 @@ git push -u origin main
 - TrOCR über Transformers.js als experimenteller zweiter Handschrift-Versuch.
 - Beim ersten OCR-Lauf werden Modell- und Sprachdaten geladen, Internet nötig.
 - Fälle, Verzeichnis und verkleinerte Fotos liegen lokal im Browser (`localStorage`). Export als JSON oder CSV ist manuell.
-- Das Startverzeichnis ist nur Testdatenbank. Reale Adressen brauchen internes Verzeichnis oder CSV-Import.
+- Das Startverzeichnis ist nur Testdatenbank. Reale Adressen kommen aus der BW-Adressdatenbank (OpenStreetMap, nur Adressen): Sie wird automatisch pro PLZ-Bereich geladen und lokal zwischengespeichert — die Datendateien selbst liegen **nicht** im Git, nur die Beschreibung in [`docs/ADRESSDATENBANK.md`](docs/ADRESSDATENBANK.md). Fallback: Adressdatei manuell wählen oder CSV-Import unten.
 
 ## CSV-Import
 

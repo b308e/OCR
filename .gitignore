@@ -6,3 +6,7 @@ dist
 .env.*
 !.env.example
 *.tsbuildinfo
+
+# Lokale BW-Adressdatenbank (OpenStreetMap, nur Adressen) – wird NICHT eingecheckt,
+# nur ihre Beschreibung liegt im Repo (docs/ADRESSDATENBANK.md)
+/public/adressen/
