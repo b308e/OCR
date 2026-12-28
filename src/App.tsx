@@ -248,6 +248,28 @@ export function parseAddress(
     reasons.push({ sev: 3, text: 'Keine PLZ gelesen.' });
   }
 
+  // Straße auch ohne Verzeichnis-Treffer erkennen (vor der PLZ stehen).
+  // Wichtig: sonst landen die Straßentoken in „name“ (rest) oder werden fälschlich
+  // als Ort interpretiert, weil sie nicht als „used“ markiert sind.
+  if (!streetAccepted && plzTok) {
+    const plzIdx = toks.indexOf(plzTok);
+    let i = plzIdx - 1;
+    // Hausnummer (Zahlen) überspringen
+    while (i >= 0 && /^\d+$/.test(toks[i].norm)) i--;
+    // Bis zu 3 nicht-numerische, nicht-used Tokens vor der PLZ als Straße nehmen
+    let streetStart = i;
+    let streetCount = 0;
+    while (streetStart >= 0 && streetCount < 3 && !toks[streetStart].used && !/^\d+$/.test(toks[streetStart].norm)) {
+      streetStart--;
+      streetCount++;
+    }
+    streetStart++;
+    if (streetCount > 0 && streetStart < plzIdx) {
+      rawStreet = toks.slice(streetStart, streetStart + streetCount).map((t) => t.raw).join(' ');
+      toks.slice(streetStart, streetStart + streetCount).forEach((t) => { t.used = true; });
+    }
+  }
+
   let ortDisplay = ''; let rawOrt = ''; let ortStatus: Status = 'UNKLAR';
   let ortPercent = 30; let ortNote = 'Kein Ort gelesen.';
   const orte = [...new Set(directory.map((e) => e.ort).filter(Boolean))];
@@ -350,6 +372,13 @@ export function parseAddress(
       streetNote = `Schreibfehler korrigiert: „${rawStreet}“ → ${streetEntry.strasse} (Abstand ${streetDist}, 2. Kandidat: ${secondCandidate ?? 'keiner'}).`;
       reasons.push({ sev: 0, text: `Schreibfehler „${rawStreet}“ eindeutig korrigiert.` });
     }
+  } else if (rawStreet) {
+    streetValue = rawStreet;
+    streetStatus = 'VORSCHLAG';
+    streetPercent = 40;
+    streetNote = `Straße erkannt (nicht im Verzeichnis): "${rawStreet}".`;
+    addErr('Straße nicht im Verzeichnis');
+    reasons.push({ sev: 3, text: `Straße "${rawStreet}" nicht im Verzeichnis – bitte prüfen.` });
   } else {
     addErr('Straße unbekannt');
     reasons.push({ sev: 3, text: 'Straße nicht im Verzeichnis gefunden.' });
