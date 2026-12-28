@@ -12,10 +12,15 @@ import {
 import QRCode from 'react-qr-code';
 import {
   applyAutoWhiteGains, applyHomography, applyWhiteCalibration, captureWhiteCalibration, clearWhiteCalibration,
-  computeHomography, detectBrightQuad, detectTextWindow, estimateAutoWhiteGains, loadWhiteCalibration, measureRectMm,
+  computeHomography, detectBrightQuad, detectEnvelopeInPlaneCanvas, detectTextWindow, estimateAutoWhiteGains, loadWhiteCalibration, measureRectMm,
   saveWhiteCalibration, warpPerspective,
   type QuadFrac, type WhiteCalibration,
 } from './kalibrierung';
+import {
+  clearLernModell, lernenAusPaar, lernDistanz, loadLernModell, mergeLernModell, modellAlsCsv, modellAusCsv,
+  parseLernExport, saveLernModell, topVerwechslungen,
+  type LernModell,
+} from './lernen';
 
 /* ================= Verzeichnis & Parser (bestehend, erweitert) ================= */
 
@@ -95,7 +100,7 @@ interface ParseResult {
   lines: Segment[][]; blockLines: string[];
   secondCandidate: string | null;
 }
-interface ParseOpts { similarActive?: boolean; foil?: boolean; senderSeparated?: boolean }
+interface ParseOpts { similarActive?: boolean; foil?: boolean; senderSeparated?: boolean; learned?: LernModell | null }
 
 function parseAddress(
   rawInput: string,
@@ -174,7 +179,7 @@ function parseAddress(
     for (let i = 0; i + st.length <= toks.length; i++) {
       const win = toks.slice(i, i + st.length);
       if (win.some((t) => /^\d{4,5}$/.test(t.norm))) continue;
-      const dist = win.reduce((s, t, k) => s + damerau(t.norm, st[k]), 0);
+      const dist = win.reduce((s, t, k) => s + (opts.learned ? lernDistanz(t.norm, st[k], opts.learned) : damerau(t.norm, st[k])), 0);
       candidates.push({ entry, dist, start: i, end: i + st.length, alias: false });
     }
   }
@@ -208,7 +213,7 @@ function parseAddress(
     if (knownPlz.includes(plzRaw)) {
       plzDisplay = plzRaw; plzStatus = 'AUTO'; plzPercent = 98; plzNote = 'Im Verzeichnis.';
     } else {
-      const near = knownPlz.map((p) => ({ p, d: damerau(plzRaw, p) })).sort((a, b) => a.d - b.d)[0];
+      const near = knownPlz.map((p) => ({ p, d: opts.learned ? lernDistanz(plzRaw, p, opts.learned) : damerau(plzRaw, p) })).sort((a, b) => a.d - b.d)[0];
       if (near && near.d <= 1) {
         plzDisplay = `${plzRaw} → ${near.p}?`; plzStatus = 'VORSCHLAG'; plzPercent = 72;
         plzNote = `Nicht im Verzeichnis. Vorschlag ${near.p} (Zahlendreher?) – nicht still korrigieren.`;
@@ -513,7 +518,7 @@ const TAGS = ['Unschärfe', 'Folienreflexion', 'Stempel', 'Absender', 'Fenster',
 interface Rec { id: string; value: Record<string, unknown>; created_at: string; updated_at: string }
 
 const LS_PREFIX = 'ocr-videocodierung:';
-const APP_VERSION = '0.1.3'; // bei jedem 0.x-Schritt zusammen mit package.json erhöhen
+const APP_VERSION = '0.1.4'; // bei jedem 0.x-Schritt zusammen mit package.json erhöhen
 function readCollection(collection: string): Rec[] {
   try { return JSON.parse(localStorage.getItem(LS_PREFIX + collection) ?? '[]') as Rec[]; }
   catch { return []; }
@@ -948,24 +953,32 @@ function locateRecipient(
 ): RectFrac | null {
   if (canvasW <= 0 || canvasH <= 0) return null;
   const withBox = words.filter((w) => w.bbox);
-  const candidates = withBox.filter((w) => /^\d{5}$/.test(w.text.replace(/\D/g, '')));
+  const candidates = withBox.filter((w) => {
+    const digits = w.text.replace(/\D/g, '');
+    // PLZ als eigenes Wort oder am Wortanfang („71093Weil“); schwache Treffer raus
+    return (digits.length === 5 && /^\d{5}(\D|$)/.test(w.text.trim())) && w.confidence >= 35;
+  });
   let best: { score: number; rect: RectFrac } | null = null;
   for (const cand of candidates) {
     const b = cand.bbox as NonNullable<OcrWord['bbox']>;
     const cy = (b.y0 + b.y1) / 2 / canvasH;
-    if (cy < 0.15) continue; // Absender-PLZ ganz oben überspringen
     const lineH = Math.max(1, b.y1 - b.y0);
     const yMin = b.y0 - lineH * 4.5;
     const yMax = b.y1 + lineH * 1.3;
     const cluster = withBox.filter((w) => {
       const wb = w.bbox as NonNullable<OcrWord['bbox']>;
       const wy = (wb.y0 + wb.y1) / 2;
-      return wy >= yMin && wy <= yMax;
+      // Nur Wörter, die grob am selben linken Rand wie die PLZ-Zeile stehen –
+      // sonst mischt sich z. B. ein Stempelblock rechts daneben in den Block.
+      return wy >= yMin && wy <= yMax && wb.x0 <= b.x1 + canvasW * 0.3 && wb.x1 >= b.x0 - canvasW * 0.05;
     });
     if (cluster.length < 2) continue;
     const lineYs = cluster.map((w) => Math.round((w.bbox as NonNullable<OcrWord['bbox']>).y0 / Math.max(4, lineH / 2)));
     const lines = new Set(lineYs).size;
-    const score = lines * 10 + (lineH / canvasH) * 200 + cy * 5;
+    if (lines < 2) continue; // Empfängerblock hat Name/Straße über der PLZ
+    // Absender-PLZ (klein, weit oben) nur abwerten statt hart zu überspringen:
+    // In gedrehten Bildern kann auch die echte PLZ oben landen.
+    const score = lines * 10 + (lineH / canvasH) * 200 + cy * 5 - (cy < 0.15 ? 25 : 0) + cand.confidence / 10;
     let x0 = canvasW; let x1 = 0; let yy0 = canvasH; let yy1 = 0;
     for (const w of cluster) {
       const wb = w.bbox as NonNullable<OcrWord['bbox']>;
@@ -1007,16 +1020,28 @@ async function makeCrop(
     rotateDeg?: number;
     /** 'original' = directRect gilt im ungezerrten Original (wird bei A4-Entzerrung umgerechnet) */
     directRectSpace?: 'canvas' | 'original';
+    /** Ohne directRect: Adressfenster per Textblock-Suche in der Arbeitsebene finden */
+    autoText?: boolean;
+    /** Manuell gezogene Umschlag-Kontur (Originalfoto). Wenn gesetzt, wird der
+     *  Umschlag NICHT neu erkannt, sondern diese Kontur für die mm-Messung genutzt. */
+    envelopeQuad?: QuadFrac | null;
   } = {},
 ): Promise<{
   blob: Blob; dataUrl: string; thumbDataUrl: string; width: number; height: number;
   canvasWidth: number; canvasHeight: number;
   a4Quad: QuadFrac | null; envelopeMm: { wMm: number; hMm: number } | null;
+  /** Gefundenes Textfenster in Arbeitsebenen-Bruchteilen (nach A4-Entzerrung ggf. Blattebene) */
+  autoRect: RectFrac | null;
+  /** Dasselbe Fenster zurück ins Originalfoto abgebildet (fürs Overlay) */
+  autoRectOriginal: RectFrac | null;
+  /** Umschlag-Kontur im Originalfoto (auto-erkannt in der A4-Ebene oder manuell) */
+  envelopeQuad: QuadFrac | null;
 }> {
   const img = await loadHtmlImage(file);
 
-  // Arbeitsbild (max. 1600 px): Weißabgleich/Flatfield in Originalkoordinaten anwenden
-  const workScale = Math.min(1, 1600 / Math.max(1, img.naturalWidth, img.naturalHeight));
+  // Arbeitsbild (max. 2400 px): Weißabgleich/Flatfield in Originalkoordinaten anwenden.
+  // 2400 statt 1600, damit kleine Fenstertexte nicht wegschrumpfen.
+  const workScale = Math.min(1, 2400 / Math.max(1, img.naturalWidth, img.naturalHeight));
   const work = document.createElement('canvas');
   work.width = Math.max(1, Math.round(img.naturalWidth * workScale));
   work.height = Math.max(1, Math.round(img.naturalHeight * workScale));
@@ -1041,7 +1066,7 @@ async function makeCrop(
     if (!usedQuad) usedQuad = detectBrightQuad(work);
     if (usedQuad) srcCanvas = warpPerspective(work, usedQuad);
   }
-  const envelopeMm = usedQuad && opts.envelope ? measureRectMm(usedQuad, opts.envelope) : null;
+  let envelopeMm = usedQuad && opts.envelope ? measureRectMm(usedQuad, opts.envelope) : null;
 
   // Nach A4-Entzerrung beziehen sich Lage-Brüche auf das Blatt selbst (nicht auf den Umschlag im Original).
   // Ein von Hand im Originalfoto markiertes Rechteck wird per Homographie in die Blattebene umgerechnet.
@@ -1066,13 +1091,82 @@ async function makeCrop(
       };
     }
   }
-  const f = direct
+  // Automatische Textsuche in der Arbeitsebene (nach A4-Entzerrung = Blattebene,
+  // sonst Originalfoto). Das ersetzt die frühere Annahme „Umschlag = das helle
+  // A4-Blatt darunter, Adresse fest unten rechts“.
+  let autoRect: RectFrac | null = null;
+  if (!direct && opts.autoText) {
+    try { autoRect = detectTextWindow(srcCanvas); } catch { autoRect = null; }
+  }
+  const f = direct ?? autoRect
     ?? (usedQuad ? cropFractions(position) : effectiveCropFractions(position, opts.envelope ?? null));
+  // Fenster fürs Overlay ins Originalfoto zurückrechnen
+  let autoRectOriginal: RectFrac | null = null;
+  if (autoRect) {
+    if (usedQuad) {
+      const hInv = computeHomography([{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }], usedQuad);
+      if (hInv) {
+        const mapped = [
+          { x: autoRect.x, y: autoRect.y },
+          { x: autoRect.x + autoRect.w, y: autoRect.y },
+          { x: autoRect.x, y: autoRect.y + autoRect.h },
+          { x: autoRect.x + autoRect.w, y: autoRect.y + autoRect.h },
+        ].map((p) => applyHomography(hInv, p.x, p.y));
+        const xs = mapped.map((p) => p.x); const ys = mapped.map((p) => p.y);
+        const x0 = Math.max(0, Math.min(...xs)); const y0 = Math.max(0, Math.min(...ys));
+        autoRectOriginal = {
+          x: x0, y: y0,
+          w: Math.max(0.02, Math.min(1, Math.max(...xs)) - x0),
+          h: Math.max(0.02, Math.min(1, Math.max(...ys)) - y0),
+        };
+      }
+    } else {
+      autoRectOriginal = autoRect;
+    }
+  }
+  // Umschlag-Kontur: manuell gezogene Kontur hat Vorrang ("hängt an den
+  // Kanten"), sonst in der entzerrten A4-Ebene automatisch erkennen und
+  // Ecken zurück ins Originalfoto abbilden. Daraus auch das mm-Maß.
+  let envelopeQuadOut: QuadFrac | null = opts.envelopeQuad ?? null;
+  if (usedQuad) {
+    const unit = [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
+    const hFwd = computeHomography(usedQuad, unit);
+    const hInv = computeHomography(unit, usedQuad);
+    const mmFromPlanePts = (pts: { x: number; y: number }[]) => {
+      const mm = pts.map((p) => ({ x: p.x * 210, y: p.y * 297 }));
+      const d = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(a.x - b.x, a.y - b.y);
+      const wMm = Math.round((d(mm[0], mm[1]) + d(mm[3], mm[2])) / 2);
+      const hMm = Math.round((d(mm[0], mm[3]) + d(mm[1], mm[2])) / 2);
+      return wMm >= 55 && wMm <= 240 && hMm >= 35 && hMm <= 295 && !(wMm > 195 && hMm > 280)
+        ? { wMm, hMm } : null;
+    };
+    if (opts.envelopeQuad && hFwd) {
+      const pts = opts.envelopeQuad.map((p) => applyHomography(hFwd, p.x, p.y));
+      envelopeMm = mmFromPlanePts(pts) ?? envelopeMm;
+    } else if (!opts.envelopeQuad) {
+      try {
+        const planeRect = detectEnvelopeInPlaneCanvas(srcCanvas, autoRect);
+        if (planeRect && hInv) {
+          const corners = [
+            { x: planeRect.x, y: planeRect.y },
+            { x: planeRect.x + planeRect.w, y: planeRect.y },
+            { x: planeRect.x + planeRect.w, y: planeRect.y + planeRect.h },
+            { x: planeRect.x, y: planeRect.y + planeRect.h },
+          ];
+          envelopeQuadOut = corners.map((p) => applyHomography(hInv, p.x, p.y)) as unknown as QuadFrac;
+          envelopeMm = mmFromPlanePts(corners) ?? envelopeMm;
+        }
+      } catch { /* Erkennung optional – manuelles Ziehen bleibt möglich */ }
+    }
+  }
   const sx = Math.round(srcCanvas.width * f.x);
   const sy = Math.round(srcCanvas.height * f.y);
   const sw = Math.round(srcCanvas.width * f.w);
   const sh = Math.round(srcCanvas.height * f.h);
-  const scale = Math.min(2.5, Math.max(0.25, 1600 / Math.max(1, sw)));
+  // Kleine Zuschnitte (Adressfenster) auf ~1400 px Zielbreite hochskalieren –
+  // OCR braucht eine Mindestschriftgröße; riesige Canvas durch Pixeldeckel vermeiden.
+  let scale = Math.min(4, Math.max(0.4, 1400 / Math.max(1, sw)));
+  while (sw * scale * sh * scale > 6_000_000 && scale > 0.2) scale *= 0.8;
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(sw * scale);
   canvas.height = Math.round(sh * scale);
@@ -1087,15 +1181,59 @@ async function makeCrop(
     for (let i = 0; i < count; i += 1) {
       grays[i] = Math.round(0.299 * pixels.data[i * 4] + 0.587 * pixels.data[i * 4 + 1] + 0.114 * pixels.data[i * 4 + 2]);
     }
-    const thr = mode === 'binar' ? otsuThreshold(grays) : 0;
-    for (let i = 0; i < count; i += 1) {
-      let v: number;
-      if (mode === 'grau') v = grays[i];
-      else if (mode === 'binar') v = grays[i] > thr ? 255 : 0;
-      else v = Math.max(0, Math.min(255, (grays[i] - 128) * 1.35 + 128)); // kontrast (bisheriger Standard)
-      pixels.data[i * 4] = v;
-      pixels.data[i * 4 + 1] = v;
-      pixels.data[i * 4 + 2] = v;
+    if (mode === 'binar') {
+      // Pipeline (am echten Fensterfoto getestet): Graustufen -> lokaler
+      // Kontrast (Abweichung vom lokalen Mittel x1,6 um 128 zentriert) ->
+      // lokal-adaptive Schwelle per Integralbild. Übersteht Folien-Reflexe und
+      // Schattenverläufe, an denen globale Schwellen scheitern. Schärfen wurde
+      // getestet und verworfen (verstärkt JPEG-/Reflex-Artefakte im Text).
+      const cw = canvas.width; const chh = canvas.height;
+      const radius = Math.max(8, Math.round(Math.min(cw, chh) / 28));
+      const buildIntegral = (data: Uint8Array) => {
+        const integral = new Float64Array((cw + 1) * (chh + 1));
+        for (let y = 0; y < chh; y += 1) {
+          let row = 0;
+          for (let x = 0; x < cw; x += 1) {
+            row += data[y * cw + x];
+            integral[(y + 1) * (cw + 1) + x + 1] = integral[y * (cw + 1) + x + 1] + row;
+          }
+        }
+        return integral;
+      };
+      const localMean = (integral: Float64Array, x: number, y: number) => {
+        const xa = Math.max(0, x - radius); const xb = Math.min(cw, x + radius + 1);
+        const ya = Math.max(0, y - radius); const yb = Math.min(chh, y + radius + 1);
+        const sum = integral[yb * (cw + 1) + xb] - integral[ya * (cw + 1) + xb]
+          - integral[yb * (cw + 1) + xa] + integral[ya * (cw + 1) + xa];
+        return sum / Math.max(1, (xb - xa) * (yb - ya));
+      };
+      // 1) Lokaler Kontrast
+      const int1 = buildIntegral(grays);
+      const contrasted = new Uint8Array(count);
+      for (let y = 0; y < chh; y += 1) {
+        for (let x = 0; x < cw; x += 1) {
+          const i = y * cw + x;
+          contrasted[i] = Math.max(0, Math.min(255, Math.round((grays[i] - localMean(int1, x, y)) * 1.6 + 128)));
+        }
+      }
+      // 2) Adaptive Schwelle auf dem kontrastierten Bild
+      const int2 = buildIntegral(contrasted);
+      for (let y = 0; y < chh; y += 1) {
+        for (let x = 0; x < cw; x += 1) {
+          const i = y * cw + x;
+          const v = contrasted[i] < localMean(int2, x, y) - 12 ? 0 : 255;
+          pixels.data[i * 4] = v; pixels.data[i * 4 + 1] = v; pixels.data[i * 4 + 2] = v;
+        }
+      }
+    } else {
+      for (let i = 0; i < count; i += 1) {
+        let v: number;
+        if (mode === 'grau') v = grays[i];
+        else v = Math.max(0, Math.min(255, (grays[i] - 128) * 1.35 + 128)); // kontrast
+        pixels.data[i * 4] = v;
+        pixels.data[i * 4 + 1] = v;
+        pixels.data[i * 4 + 2] = v;
+      }
     }
     ctx.putImageData(pixels, 0, 0);
   }
@@ -1138,6 +1276,9 @@ async function makeCrop(
     canvasHeight: finalH,
     a4Quad: usedQuad,
     envelopeMm,
+    autoRect,
+    autoRectOriginal,
+    envelopeQuad: envelopeQuadOut,
   };
 }
 
@@ -1162,7 +1303,9 @@ export default function App() {
   // Bildverarbeitung & Ablauf (Auswahl in der App, wird lokal gespeichert)
   const [preprocess, setPreprocess] = useState<PreprocessMode>(() => {
     const v = localStorage.getItem(`${LS_PREFIX}preprocess`);
-    return v === 'original' || v === 'grau' || v === 'binar' ? v : 'kontrast';
+    // 'kontrast' war der alte Standard und wird auf das adaptive Schwarz-Weiß
+    // migriert (liest Folien-Reflexe deutlich besser); Wahl bleibt änderbar.
+    return v === 'original' || v === 'grau' ? v : 'binar';
   });
   const [cropMode, setCropMode] = useState<'fest' | 'auto' | 'vollauto'>(() => {
     const v = localStorage.getItem(`${LS_PREFIX}cropmode`);
@@ -1170,6 +1313,8 @@ export default function App() {
     return v === 'fest' ? 'fest' : 'vollauto';
   });
   const [envelope, setEnvelope] = useState<RectFrac | null>(null);
+  /** Umschlag als Vierpunkt-Kontur im Originalfoto (TL,TR,BR,BL) – auto oder von Hand gezogen */
+  const [envelopeQuad, setEnvelopeQuad] = useState<QuadFrac | null>(null);
   const [detectedRect, setDetectedRect] = useState<RectFrac | null>(null);
   const [lockZones, setLockZones] = useState(() =>
     localStorage.getItem(`${LS_PREFIX}zonefix`) === '1');
@@ -1433,9 +1578,11 @@ export default function App() {
     return { directory: mergeEntries(dir, osmEntries), aliases: al };
   }, [dirRecords, osmEntries]);
 
+  const [lernModell, setLernModell] = useState<LernModell>(() => loadLernModell());
+  const [lernMsg, setLernMsg] = useState<string | null>(null);
   const result = useMemo(
-    () => parseAddress(rawText, testOpts, directory, aliases),
-    [rawText, testOpts, directory, aliases],
+    () => parseAddress(rawText, { ...testOpts, learned: lernModell }, directory, aliases),
+    [rawText, testOpts, directory, aliases, lernModell],
   );
   const testResult = useMemo(
     () => parseAddress(activeTest.raw, activeTest, directory, aliases),
@@ -1506,7 +1653,7 @@ export default function App() {
   const analyzeText = async (text: string) => {
     const fresh = await ensureOsmForText(text);
     const dirForParse = fresh ? mergeEntries(directory, fresh) : directory;
-    setCorrected(correctedFrom(parseAddress(text, testOpts, dirForParse, aliases)));
+    setCorrected(correctedFrom(parseAddress(text, { ...testOpts, learned: lernModell }, dirForParse, aliases)));
     setSaveMsg(null);
     saveKey.current = newKey();
     setTab('ergebnis');
@@ -1523,12 +1670,16 @@ export default function App() {
       setDetectedRect(null);
       setA4Quad(null);
       let env: RectFrac | null = null;
-      if (cropMode !== 'fest' || refMode === 'a4') {
+      // Ohne A4-Referenz: helles Objekt auf dunklem Grund als Umschlag-Rechteck.
+      // MIT A4-Referenz erkennt makeCrop den Umschlag innerhalb der entzerrten
+      // Blattebene (das helle Objekt im Original wäre das Blatt selbst!).
+      if (refMode !== 'a4' && cropMode !== 'fest') {
         env = await detectEnvelope(file).catch(() => null);
         setEnvelope(env);
       } else {
         setEnvelope(null);
       }
+      setEnvelopeQuad(null);
       const crop = await makeCrop(file, position, {
         mode: preprocess,
         envelope: env,
@@ -1536,7 +1687,20 @@ export default function App() {
         a4Quad: null,
         whiteCal: activeWhiteCal,
         autoWhite: activeAutoWhite,
+        autoText: cropMode === 'vollauto',
+        envelopeQuad: null,
       });
+      if (crop.envelopeQuad) {
+        setEnvelopeQuad(crop.envelopeQuad);
+        const xs = crop.envelopeQuad.map((p) => p.x); const ys = crop.envelopeQuad.map((p) => p.y);
+        const x0 = Math.min(...xs); const y0 = Math.min(...ys);
+        setEnvelope({ x: x0, y: y0, w: Math.max(...xs) - x0, h: Math.max(...ys) - y0 });
+      }
+      if (crop.autoRectOriginal) {
+        setDetectedRect(crop.autoRectOriginal);
+        setPosition(positionFromRect(crop.autoRectOriginal));
+        setWindowEnv('ja');
+      }
       setPhotoThumb(crop.thumbDataUrl);
       setA4Quad(crop.a4Quad);
       setPhotoSize({ w: crop.width, h: crop.height });
@@ -1570,11 +1734,10 @@ export default function App() {
         `Foto geladen: ${crop.width}×${crop.height}, Seitenverhältnis ${aspect.toFixed(2)}:1` +
         (lockZones ? ' – Zone fixiert, Verhältnis/Lage/Format bleiben wie eingestellt.' : '.') +
         (cropMode === 'auto'
-          ? env ? ' Umschlag automatisch erkannt – Lesebereich relativ zum Umschlag. Jetzt OCR versuchen.'
-                : ' Kein Umschlag sicher erkannt – fester Lesebereich wird verwendet. Jetzt OCR versuchen.'
-          : cropMode === 'vollauto'
-            ? ' Vollautomatik sucht den Empfängerbereich beim Lesen (PLZ im Gesamtbild).'
-            : ' Jetzt OCR versuchen.') + a4Msg,
+          ? crop.autoRectOriginal
+              ? ' Adressfenster im Foto gefunden (grün). „Adresse lesen“ probiert die Drehungen durch und liest nur diesen Bereich.'
+              : ' Kein Textbereich sicher gefunden – fester Lesebereich wird verwendet. Fotografieren Sie näher/direkter oder stellen Sie unter Erweitert „Fest“ ein.'
+            : ' Fester Lesebereich nach Lage unten. Jetzt OCR versuchen.') + a4Msg,
       );
     } catch (e) {
       setEngineMsg(`Foto konnte nicht gelesen werden: ${e instanceof Error ? e.message : String(e)}`);
@@ -1599,6 +1762,8 @@ export default function App() {
         a4: refMode === 'a4', a4Quad, whiteCal: activeWhiteCal, autoWhite: activeAutoWhite,
         directRect: manualAddrRect,
         directRectSpace: manualAddrRect ? 'original' : 'canvas',
+        autoText: cropMode === 'vollauto' && !manualAddrRect,
+        envelopeQuad,
         rotateDeg: manualRotate,
       });
       setA4Quad(crop.a4Quad);
@@ -1612,99 +1777,144 @@ export default function App() {
       let locatedRotation = 0;
 
       if (cropMode === 'vollauto' && !manualAddrRect) {
-        // Stufe 1: Gesamtbild lesen und Empfängerblock um die PLZ finden –
-        // auch wenn der Umschlag hochkant/schräg liegt (alle 4 Drehungen probieren,
-        // dann Textdichte-Fenster als Fallback).
-        setOcrStatus('Vollautomatik: Empfängerbereich wird im Gesamtbild gesucht (PLZ) …');
+        // Neue Reihenfolge (0.1.4):
+        // 1) Adressfenster per Textblock-Suche im Arbeitsbild finden (klein/schnell,
+        //    hoch- wie querformatig). Darauf alle Drehungen mit Bewertung probieren
+        //    und die beste behalten – NICHT bei der ersten PLZ-Ziffernfolge abbrechen.
+        // 2) Erst wenn das scheitert: PLZ-Suche im Gesamtbild (alle Drehungen bewerten).
+        // 3) Sonst fester Lesebereich (crop oben).
+        setOcrStatus('Adressfenster wird gesucht und gelesen …');
         const full = await makeCrop(photoFile, position, {
           mode: preprocess, directRect: { x: 0, y: 0, w: 1, h: 1 },
           a4: refMode === 'a4', a4Quad, whiteCal: activeWhiteCal, autoWhite: activeAutoWhite,
+          envelopeQuad,
         });
         setA4Quad(full.a4Quad);
         const baseImg = await loadImageFromBlob(full.blob);
         const baseW = full.canvasWidth;
         const baseH = full.canvasHeight;
-        const TesseractLocate = await import('tesseract.js');
-        const locateWorker = await TesseractLocate.createWorker('deu+eng', 1);
-        const recognizeWords = async (blob: Blob): Promise<OcrWord[]> => {
-          const rec = await locateWorker.recognize(blob);
-          return (rec.data.words ?? []).map((w: { text: string; confidence: number; bbox?: OcrWord['bbox'] }) => ({
-            text: w.text, confidence: Math.round(w.confidence), bbox: w.bbox,
-          }));
+        const win = detectTextWindow(baseImg);
+        // Fenster aus der Arbeitsebene (ggf. A4-Blattebene) zurück ins Originalfoto
+        const toOriginal = (r: RectFrac): RectFrac => {
+          if (!full.a4Quad) return r;
+          const hInv = computeHomography([{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }], full.a4Quad);
+          if (!hInv) return r;
+          const m = [
+            { x: r.x, y: r.y }, { x: r.x + r.w, y: r.y },
+            { x: r.x, y: r.y + r.h }, { x: r.x + r.w, y: r.y + r.h },
+          ].map((p) => applyHomography(hInv, p.x, p.y));
+          const xs = m.map((p) => p.x); const ys = m.map((p) => p.y);
+          const x0 = Math.max(0, Math.min(...xs)); const y0 = Math.max(0, Math.min(...ys));
+          return {
+            x: x0, y: y0,
+            w: Math.max(0.02, Math.min(1, Math.max(...xs)) - x0),
+            h: Math.max(0.02, Math.min(1, Math.max(...ys)) - y0),
+          };
         };
-        try {
-          for (const rot of [0, 90, 180, 270]) {
-            const rotated = rot === 0
-              ? { blob: full.blob, width: baseW, height: baseH }
-              : await rotateSourceToBlob(baseImg, rot);
-            const words = await recognizeWords(rotated.blob);
-            const rectRot = locateRecipient(words, rotated.width, rotated.height);
-            if (rectRot) {
-              locatedRotation = rot;
-              locatedFrameRect = rectRot;
-              locatedWords = words;
-              locatedCanvas = { w: rotated.width, h: rotated.height };
-              locatedRect = mapRectFromRotated(rectRot, rotated.width, rotated.height, baseW, baseH, rot);
-              break;
-            }
-          }
-          if (!locatedRect) {
-            // Fallback: Textfenster per Dichte finden, darauf Drehungen mit kleinerem Bild probieren
-            const region: RectFrac = !full.a4Quad && envelope
-              ? envelope
-              : { x: 0, y: 0, w: 1, h: 1 };
-            const win = detectTextWindow(baseImg, region);
+        const rotationOrder = (w: number, h: number): number[] =>
+          w >= h ? [0, 180, 90, 270] : [90, 270, 0, 180];
+        const scoreText = (t: string, ws: OcrWord[]) => {
+          const plz = /\b\d{5}\b/.test(t);
+          const street = /(str\.|straße|strasse|weg|allee|platz|ring|damm|ufer|gasse|chaussee)/i.test(t);
+          const avg = ws.length ? ws.reduce((s, w) => s + w.confidence, 0) / ws.length : 0;
+          return { score: (plz ? 1000 : 0) + (street ? 250 : 0) + avg + Math.min(ws.length, 25) * 2, plz, street, avg };
+        };
+
+        if (engine === 'tesseract') {
+          const TesseractLocate = await import('tesseract.js');
+          const locateWorker = await TesseractLocate.createWorker('deu+eng', 1);
+          const recognize = async (blob: Blob): Promise<{ words: OcrWord[]; text: string }> => {
+            const rec = await locateWorker.recognize(blob);
+            return {
+              text: rec.data.text ?? '',
+              words: (rec.data.words ?? []).map((w: { text: string; confidence: number; bbox?: OcrWord['bbox'] }) => ({
+                text: w.text, confidence: Math.round(w.confidence), bbox: w.bbox,
+              })),
+            };
+          };
+          try {
             if (win) {
-              const cropCanvas = document.createElement('canvas');
-              cropCanvas.width = Math.max(8, Math.round(win.w * baseW));
-              cropCanvas.height = Math.max(8, Math.round(win.h * baseH));
-              const cctx = cropCanvas.getContext('2d');
-              if (cctx) {
-                cctx.drawImage(
-                  baseImg,
-                  win.x * baseW, win.y * baseH, win.w * baseW, win.h * baseH,
-                  0, 0, cropCanvas.width, cropCanvas.height,
-                );
-                let bestPass: { rot: number; words: OcrWord[]; width: number; height: number; score: number } | null = null;
-                for (const rot of [0, 90, 180, 270]) {
-                  const rotated = await rotateSourceToBlob(cropCanvas, rot);
-                  const words = await recognizeWords(rotated.blob);
-                  const hasPlz = words.some((w) => /^\d{5}$/.test(w.text.replace(/\D/g, '')));
-                  const avg = words.length ? words.reduce((s, w) => s + w.confidence, 0) / words.length : 0;
-                  const score = (hasPlz ? 1000 : 0) + avg + Math.min(words.length, 20);
-                  if (!bestPass || score > bestPass.score) {
-                    bestPass = { rot, words, width: rotated.width, height: rotated.height, score };
+              const winCanvas = document.createElement('canvas');
+              winCanvas.width = Math.max(8, Math.round(win.w * baseW));
+              winCanvas.height = Math.max(8, Math.round(win.h * baseH));
+              const wctx = winCanvas.getContext('2d');
+              if (wctx) {
+                wctx.drawImage(baseImg, win.x * baseW, win.y * baseH, win.w * baseW, win.h * baseH, 0, 0, winCanvas.width, winCanvas.height);
+                let best: { rot: number; words: OcrWord[]; text: string; width: number; height: number } & ReturnType<typeof scoreText> | null = null;
+                // Erst AUTO (im Test am zuverlässigsten auf adaptiv-binarisierten
+                // Fensterfotos), dann SINGLE_BLOCK als zweite Chance.
+                for (const psm of [TesseractLocate.PSM.AUTO, TesseractLocate.PSM.SINGLE_BLOCK]) {
+                  await locateWorker.setParameters({ tessedit_pageseg_mode: psm });
+                  for (const rot of rotationOrder(win.w * baseW, win.h * baseH)) {
+                    const rotated = await rotateSourceToBlob(winCanvas, rot);
+                    const { words, text: t } = await recognize(rotated.blob);
+                    const sc = scoreText(t, words);
+                    if (!best || sc.score > best.score) best = { rot, words, text: t, width: rotated.width, height: rotated.height, ...sc };
+                    setOcrStatus(`Adressfenster: Drehung ${rot}° probiert (PLZ ${sc.plz ? 'gefunden' : 'nicht sicher'}) …`);
+                    if (sc.plz && ((sc.street && sc.avg >= 55) || (sc.avg >= 70 && words.length >= 6))) break;
                   }
-                  if (hasPlz) break;
+                  if (best?.plz) break;
                 }
-                if (bestPass && bestPass.words.length > 0) {
-                  locatedRotation = bestPass.rot;
+                if (best && best.plz && best.words.length > 0) {
+                  locatedRotation = best.rot;
                   locatedRect = win;
-                  locatedWords = bestPass.words;
-                  locatedCanvas = { w: bestPass.width, h: bestPass.height };
+                  locatedWords = best.words;
+                  locatedCanvas = { w: best.width, h: best.height };
                   locatedFrameRect = { x: 0, y: 0, w: 1, h: 1 };
+                  (win as unknown as { __text?: string }).__text = best.text;
                 }
               }
             }
-          }
-        } finally { await locateWorker.terminate(); }
+            if (!locatedRect) {
+              // Stufe 2: PLZ-Suche im Gesamtbild, alle Drehungen bewerten (kein break)
+              await locateWorker.setParameters({ tessedit_pageseg_mode: TesseractLocate.PSM.AUTO });
+              let bestFull: { rot: number; rect: RectFrac; words: OcrWord[]; width: number; height: number; score: number } | null = null;
+              for (const rot of rotationOrder(baseW, baseH)) {
+                const rotated = rot === 0
+                  ? { blob: full.blob, width: baseW, height: baseH }
+                  : await rotateSourceToBlob(baseImg, rot);
+                const { words } = await recognize(rotated.blob);
+                const rectRot = locateRecipient(words, rotated.width, rotated.height);
+                if (!rectRot) continue;
+                const avg = words.length ? words.reduce((s, w) => s + w.confidence, 0) / words.length : 0;
+                const score = avg + Math.min(words.length, 30);
+                if (!bestFull || score > bestFull.score) {
+                  bestFull = { rot, rect: rectRot, words, width: rotated.width, height: rotated.height, score };
+                }
+              }
+              if (bestFull) {
+                locatedRotation = bestFull.rot;
+                locatedFrameRect = bestFull.rect;
+                locatedWords = bestFull.words;
+                locatedCanvas = { w: bestFull.width, h: bestFull.height };
+                locatedRect = mapRectFromRotated(bestFull.rect, bestFull.width, bestFull.height, baseW, baseH, bestFull.rot);
+              }
+            }
+          } finally { await locateWorker.terminate(); }
+        } else if (win) {
+          // TrOCR: Drehung nur aus der Blockform schätzen (Querformat 0°, sonst 90°)
+          locatedRect = win;
+          locatedRotation = win.w >= win.h ? 0 : 90;
+        }
 
         if (locatedRect) {
-          setDetectedRect(locatedRect);
-          setPosition(positionFromRect(locatedRect));
+          const origRect = toOriginal(locatedRect);
+          setDetectedRect(origRect);
+          setPosition(positionFromRect(origRect));
           setLocatedRotationSaved(locatedRotation);
+          setWindowEnv('ja');
           crop = await makeCrop(photoFile, position, {
-            mode: preprocess, directRect: locatedRect,
+            mode: preprocess, directRect: origRect, directRectSpace: 'original',
             rotateDeg: (locatedRotation + manualRotate) % 360,
             a4: refMode === 'a4', a4Quad, whiteCal: activeWhiteCal, autoWhite: activeAutoWhite,
+            envelopeQuad,
           });
           setPhotoThumb(crop.thumbDataUrl);
           setOcrStatus(
-            `Empfängerbereich gefunden${locatedRotation ? ` (Drehung ${locatedRotation}° berücksichtigt)` : ''} – wird jetzt gezielt gelesen …`,
+            `Adressbereich gefunden${locatedRotation ? ` (Drehung ${locatedRotation}°)` : ''} – wird jetzt gezielt gelesen …`,
           );
         } else {
-          setDetectedRect(null);
-          setOcrStatus('Kein Empfängerblock sicher gefunden – fester Lesebereich wird verwendet …');
+          setOcrStatus('Kein Adressfenster sicher gefunden – fester Lesebereich wird verwendet …');
         }
       }
 
@@ -1724,14 +1934,30 @@ export default function App() {
           return Math.abs(ay - by) > lh * 0.6 ? ay - by : (a.bbox?.x0 ?? 0) - (b.bbox?.x0 ?? 0);
         });
         const lines: string[] = [];
+        const lineHeights: number[] = [];
         let lastY: number | null = null;
         for (const w of sorted) {
           const y = w.bbox?.y0 ?? 0;
           const lh = Math.max(6, ((w.bbox?.y1 ?? y) - y) || 10);
-          if (lastY === null || Math.abs(y - lastY) > lh * 0.6) { lines.push(w.text); lastY = y; }
-          else lines[lines.length - 1] += ` ${w.text}`;
+          if (lastY === null || Math.abs(y - lastY) > lh * 0.6) {
+            lines.push(w.text); lineHeights.push(lh); lastY = y;
+          } else {
+            lines[lines.length - 1] += ` ${w.text}`;
+            lineHeights[lineHeights.length - 1] = Math.max(lineHeights[lineHeights.length - 1], lh);
+          }
         }
-        text = lines.join('\n');
+        // Absenderzeile im Fenster (kleine Schrift, eigene PLZ) verwerfen:
+        // maßgeblich ist die PLZ-Zeile mit der größten Schrift; Zeilen darüber
+        // nur behalten, wenn sie ähnlich groß sind (Name/Straße).
+        const plzLineIdx = lines.map((l, i) => (/\b\d{5}\b/.test(l) ? i : -1)).filter((i) => i >= 0);
+        let outLines = lines;
+        if (plzLineIdx.length > 1) {
+          const recipient = plzLineIdx.reduce((a, b) => (lineHeights[b] >= lineHeights[a] ? b : a));
+          let start = recipient;
+          while (start > 0 && recipient - start < 3 && lineHeights[start - 1] >= lineHeights[recipient] * 0.7) start -= 1;
+          outLines = lines.slice(start);
+        }
+        text = outLines.join('\n');
         foundWords = inRect;
       } else if (engine === 'tesseract') {
         setOcrStatus('Tesseract.js lädt Sprachdaten deu+eng …');
@@ -1803,6 +2029,7 @@ export default function App() {
       manuellerAdressbereich: manualAddrRect,
       gefundenerEmpfaengerBereich: detectedRect,
       umschlagErkannt: Boolean(envelope),
+      umschlagViereck: envelopeQuad,
       serie: seriesMode,
       ocrRohtext: rawText,
       wortKonfidenzen: ocrWords,
@@ -1850,6 +2077,19 @@ export default function App() {
         if (now && now.count >= 2 && !now.rejected) {
           aliasNote = ` Lern-Alias erkannt: „${rawStreet}“ → „${corrected.strasse}“ – Vorschlag im Verzeichnis prüfen.`;
         }
+      }
+
+      // Mini-Lernmodell: Zeichen-Verwechslungen aus DEINER Korrektur lernen
+      // (nur beim Speichern – das ist das bestätigte Signal). Künftige
+      // Vorschläge des Parsers werden damit besser gerankt, nie still ersetzt.
+      {
+        let lm = lernModell;
+        const plzTok = rawText.match(/\b\d{5}\b/)?.[0];
+        if (plzTok && corrected.plz && /^\d{5}$/.test(corrected.plz)) lm = lernenAusPaar(lm, plzTok, corrected.plz);
+        const ortTok = plzTok ? rawText.slice(rawText.indexOf(plzTok) + plzTok.length).trim().split(/\s+/)[0] : '';
+        if (ortTok && corrected.ort) lm = lernenAusPaar(lm, ortTok, corrected.ort);
+        if (rawStreet && corrected.strasse) lm = lernenAusPaar(lm, rawStreet, corrected.strasse);
+        if (lm !== lernModell) { saveLernModell(lm); setLernModell(lm); }
       }
 
       if (seriesMode) {
@@ -2034,6 +2274,48 @@ export default function App() {
     setAliasSuggestions(list);
   };
 
+  // Gelerntes exportieren/importieren (Sicherung, zweites Gerät, Auswertung)
+  const exportLernJson = () => {
+    download('gelerntes-ocr-lernen.json', JSON.stringify({
+      exportiertAm: new Date().toISOString(), version: 1, lernModell, aliasVorschlaege: aliasSuggestions,
+    }, null, 2), 'application/json');
+    setLernMsg('JSON-Export heruntergeladen (Lernmodell + Alias-Vorschläge).');
+  };
+  const exportLernCsv = () => {
+    download('zeichen-verwechslungen.csv', modellAlsCsv(lernModell), 'text/csv');
+    setLernMsg('CSV-Export heruntergeladen (falsch;richtig;anzahl).');
+  };
+  const importLernFile = async (file: File | null) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      let merged = lernModell;
+      let aliasN = 0;
+      if (file.name.toLowerCase().endsWith('.csv')) {
+        merged = mergeLernModell(lernModell, modellAusCsv(text));
+      } else {
+        const parsed = parseLernExport(text);
+        if (parsed.modell) merged = mergeLernModell(lernModell, parsed.modell);
+        if (parsed.aliasVorschlaege && parsed.aliasVorschlaege.length > 0) {
+          const kk = (s: { raw: string; canonical: string }) => `${s.raw.toLowerCase()}|${s.canonical.toLowerCase()}`;
+          const list = loadAliasSuggestions();
+          for (const inc of parsed.aliasVorschlaege) {
+            const hit = list.find((x) => kk(x) === kk(inc));
+            if (hit) hit.count += inc.count; else list.push({ ...inc });
+            aliasN += 1;
+          }
+          storeAliasSuggestions(list);
+          setAliasSuggestions(list);
+        }
+      }
+      saveLernModell(merged);
+      setLernModell(merged);
+      setLernMsg(`Importiert: ${merged.gesamt} gelernte Ersetzungen gesamt${aliasN ? `, ${aliasN} Alias-Vorschläge zusammengeführt` : ''}.`);
+    } catch (e) {
+      setLernMsg(`Import fehlgeschlagen: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
   const onWhiteCalFile = async (file: File | null) => {
     if (!file) return;
     setWhiteMsg('Kalibrierung wird aus dem Weißbild berechnet …');
@@ -2078,6 +2360,13 @@ export default function App() {
             return n;
           });
         } else if (kind === 'brief') {
+          // Umschlag hängt an seiner Vierpunkt-Kontur (auto oder von Hand)
+          setEnvelopeQuad((prev) => {
+            if (!prev) return prev;
+            const n = [...prev] as unknown as QuadFrac;
+            (n as unknown as { x: number; y: number }[])[idx] = { x, y };
+            return n;
+          });
           setEnvelope((prev) => (prev ? withRectCorner(prev, idx, x, y) : prev));
         } else {
           setManualAddrRect((prev) => (prev ? withRectCorner(prev, idx, x, y) : prev));
@@ -2104,7 +2393,10 @@ export default function App() {
         autoWhite: activeAutoWhite,
         directRect: manualAddrRect
           ?? (cropMode === 'vollauto' && detectedRect ? detectedRect : null),
-        directRectSpace: manualAddrRect ? 'original' : 'canvas',
+        // detectedRect/manualAddrRect sind Originalfoto-Koordinaten
+        directRectSpace: 'original',
+        autoText: cropMode === 'vollauto' && !manualAddrRect && !detectedRect,
+        envelopeQuad,
         rotateDeg: previewRotate,
       });
       setProcessedPreview(c.dataUrl);
@@ -2116,7 +2408,7 @@ export default function App() {
     const t = window.setTimeout(() => { void refreshProcessedPreview(); }, 500);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [photoFile, preprocess, cropMode, refMode, whiteMode, manualRotate, position, envelope, a4Quad, manualAddrRect, detectedRect, locatedRotationSaved]);
+  }, [photoFile, preprocess, cropMode, refMode, whiteMode, manualRotate, position, envelope, envelopeQuad, a4Quad, manualAddrRect, detectedRect, locatedRotationSaved]);
 
   const onOsmFile = async (file: File | null) => {
     if (!file) return;
@@ -2181,6 +2473,10 @@ export default function App() {
     : tab === 'ergebnis' ? 'Ergebnis und Korrektur'
     : tab === 'faelle' ? 'Gesammelte Fälle' : 'Testbeispiele und Verzeichnis';
 
+  // Nur anzeigen, was wirklich erkannt/gesetzt wurde – kein geratenes Rechteck.
+  const overlayAddrRect: RectFrac | null = manualAddrRect ?? detectedRect
+    ?? (cropMode === 'fest' && refMode !== 'a4' ? effectiveCropFractions(position, envelope) : null);
+
   const renderHandles = (kind: 'a4' | 'brief' | 'adresse', corners: { x: number; y: number }[]) =>
     corners.map((p, i) => (
       <button
@@ -2239,11 +2535,11 @@ export default function App() {
         {tab === 'erfassen' && (
           <div className="mt-3 space-y-4">
             <section className="rounded-2xl border p-4" style={{ background: 'var(--amber-bg)', borderColor: 'var(--amber-solid)' }} aria-label="Kamera und OCR-Status">
-              <SectionTitle icon={<Camera size={20} aria-hidden />}>Foto und OCR-Engine</SectionTitle>
+              <SectionTitle icon={<Camera size={20} aria-hidden />}>Foto aufnehmen &amp; Adresse lesen</SectionTitle>
               <p className="mt-2 text-[15px] leading-snug">
-                Brief gerade von oben fotografieren. Die App schätzt das Format aus dem
-                Seitenverhältnis, schneidet den Empfängerbereich zu und versucht die Adresse
-                wirklich zu lesen. <strong>Grün</strong> ist Lesebereich, <strong>Rot</strong> ist Störbereich.
+                <strong>1</strong> Brief fotografieren &nbsp;→&nbsp; <strong>2</strong> „Adresse lesen“ &nbsp;→&nbsp; <strong>3</strong> Ergebnis prüfen.
+                Die App sucht das Adressfenster selbst – auch wenn der Brief hochkant liegt.
+                Blau = A4-Blatt (Referenz), Grün = Briefumschlag &amp; Adresse.
               </p>
               <div className="mt-3 grid gap-2 sm:grid-cols-2">
                 <label className="flex min-h-[56px] cursor-pointer items-center justify-center gap-2 rounded-2xl px-4 text-center text-[16px] font-extrabold text-white shadow-md" style={{ background: 'linear-gradient(90deg, var(--blue-dark), var(--blue))' }}>
@@ -2274,46 +2570,41 @@ export default function App() {
                       />
                     </svg>
                   )}
-                  <div className="pointer-events-none absolute border-4" style={{
-                    left: envelope ? `${envelope.x * 100}%` : '2%',
-                    top: envelope ? `${envelope.y * 100}%` : '3%',
-                    width: envelope ? `${envelope.w * 34}%` : '34%',
-                    height: envelope ? `${envelope.h * 24}%` : '24%',
-                    borderColor: 'var(--red)', background: 'rgba(207,31,31,.10)',
-                  }}>
-                    <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--red)' }}>Absender / Störung</span>
-                  </div>
-                  {cropMode === 'vollauto' && detectedRect && (
-                    <div className="pointer-events-none absolute border-4" style={{
-                      left: `${detectedRect.x * 100}%`, top: `${detectedRect.y * 100}%`,
-                      width: `${detectedRect.w * 100}%`, height: `${detectedRect.h * 100}%`,
-                      borderColor: '#7c3aed', background: 'rgba(124,58,237,.10)',
-                    }}>
-                      <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: '#7c3aed' }}>Empfänger automatisch gefunden</span>
-                    </div>
+                                    {envelopeQuad && (
+                    <>
+                      <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                        <polygon
+                          points={envelopeQuad.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                          fill="rgba(10,125,66,.07)" stroke="var(--green)" strokeWidth="3" vectorEffect="non-scaling-stroke"
+                        />
+                      </svg>
+                      <span className="pointer-events-none absolute rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ left: `${envelopeQuad[0].x * 100}%`, top: `${envelopeQuad[0].y * 100}%`, color: 'var(--green)' }}>
+                        Briefumschlag{editMode === 'brief' ? ' – Ecken ziehen' : ''}
+                      </span>
+                    </>
                   )}
-                  {cropMode === 'auto' && envelope && (
+                  {!envelopeQuad && envelope && editMode === 'brief' && (
                     <div className="pointer-events-none absolute border-4 border-dashed" style={{
                       left: `${envelope.x * 100}%`, top: `${envelope.y * 100}%`,
                       width: `${envelope.w * 100}%`, height: `${envelope.h * 100}%`,
-                      borderColor: 'var(--blue)',
+                      borderColor: 'var(--green)',
                     }}>
-                      <span className="absolute bottom-1 right-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--blue-deep)' }}>Umschlag erkannt</span>
+                      <span className="absolute bottom-1 right-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--green)' }}>Briefumschlag – Ecken ziehen</span>
                     </div>
                   )}
-                  <div className="pointer-events-none absolute border-4" style={{
-                    left: `${(manualAddrRect ?? (cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null))).x * 100}%`,
-                    top: `${(manualAddrRect ?? (cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null))).y * 100}%`,
-                    width: `${(manualAddrRect ?? (cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null))).w * 100}%`,
-                    height: `${(manualAddrRect ?? (cropMode === 'vollauto' && detectedRect ? detectedRect : effectiveCropFractions(position, cropMode === 'auto' ? envelope : null))).h * 100}%`,
-                    borderColor: 'var(--green)', background: 'rgba(10,125,66,.08)',
-                  }}>
-                    <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: 'var(--green)' }}>
-                      {manualAddrRect ? 'Empfänger lesen (manuell gesetzt)' : 'Empfänger lesen'}
-                    </span>
-                  </div>
+                  {overlayAddrRect && (
+                    <div className="pointer-events-none absolute border-4" style={{
+                      left: `${overlayAddrRect.x * 100}%`, top: `${overlayAddrRect.y * 100}%`,
+                      width: `${overlayAddrRect.w * 100}%`, height: `${overlayAddrRect.h * 100}%`,
+                      borderColor: manualAddrRect ? '#ea580c' : 'var(--green)', background: 'rgba(10,125,66,.08)',
+                    }}>
+                      <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: manualAddrRect ? '#ea580c' : 'var(--green)' }}>
+                        {manualAddrRect ? 'Adresse (manuell gesetzt)' : detectedRect ? 'Adresse – wird gelesen' : 'Fester Lesebereich'}
+                      </span>
+                    </div>
+                  )}
                   {editMode === 'a4' && a4Quad && renderHandles('a4', a4Quad)}
-                  {editMode === 'brief' && envelope && renderHandles('brief', rectCorners(envelope))}
+                  {editMode === 'brief' && (envelopeQuad ?? (envelope ? rectCorners(envelope) : null)) && renderHandles('brief', envelopeQuad ?? rectCorners(envelope as RectFrac))}
                   {editMode === 'adresse' && manualAddrRect && renderHandles('adresse', rectCorners(manualAddrRect))}
                 </div>
               )}
@@ -2337,6 +2628,18 @@ export default function App() {
                   ))}
                 </div>
               )}
+              <button
+                type="button" disabled={ocrBusy || !photoFile} onClick={() => void tryEngine()}
+                className="mt-3 flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl text-[16px] font-extrabold text-white shadow-md disabled:opacity-50"
+                style={{ background: 'linear-gradient(90deg, var(--blue-dark), var(--blue))' }}
+              >
+                <ScanLine size={20} aria-hidden />
+                {ocrBusy ? 'OCR läuft …' : engine === 'manuell' ? 'Text analysieren' : 'Adresse automatisch lesen'}
+              </button>
+              <details className="mt-3 rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: 'rgba(255,255,255,.6)' }}>
+                <summary className="cursor-pointer text-[14px] font-extrabold" style={{ color: 'var(--blue-deep)' }}>
+                  Erweiterte Einstellungen (Engine, Drehung, Kanten, A4-Referenz, Weißabgleich)
+                </summary>
               <div className="mt-3">
                 <Chips
                   label="OCR-Engine"
@@ -2357,8 +2660,8 @@ export default function App() {
                   options={[
                     { v: 'original', label: 'Original' },
                     { v: 'grau', label: 'Graustufen' },
-                    { v: 'kontrast', label: 'Kontrast (Standard)' },
-                    { v: 'binar', label: 'Schwarz-Weiß' },
+                    { v: 'kontrast', label: 'Kontrast' },
+                    { v: 'binar', label: 'Schwarz-Weiß adaptiv (Standard)' },
                   ]}
                 />
                 <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
@@ -2369,17 +2672,16 @@ export default function App() {
                 <Chips
                   label="Zuschnitt"
                   value={cropMode}
-                  onChange={(v) => { setCropMode(v as 'fest' | 'auto' | 'vollauto'); setEnvelope(null); setDetectedRect(null); }}
+                  onChange={(v) => { setCropMode(v as 'fest' | 'vollauto'); setEnvelope(null); setEnvelopeQuad(null); setDetectedRect(null); }}
                   options={[
+                    { v: 'vollauto', label: 'Automatisch: Adressfenster suchen (Standard)' },
                     { v: 'fest', label: 'Fest nach Lage (unten)' },
-                    { v: 'auto', label: 'Umschlag automatisch erkennen' },
-                    { v: 'vollauto', label: 'Vollautomatik: Empfänger finden' },
                   ]}
                 />
                 <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
                   {cropMode === 'vollauto'
-                    ? 'Vollautomatik liest erst das Gesamtbild, sucht die PLZ und nimmt den Empfängerblock um sie herum als Lesebereich – Lage unten wird dabei automatisch gesetzt. Ohne sicheren Treffer gilt „fest“.'
-                    : 'Automatisch sucht den hellen Umschlag im Foto und legt den Lesebereich relativ dazu – die Lage-Auswahl unten bleibt trotzdem maßgeblich. Ohne sicheren Treffer gilt automatisch „fest“. Hoch/Quer und Seitenverhältnis kommen in allen Modi automatisch aus dem Foto.'}
+                    ? 'Automatisch sucht den Textblock des Adressfensters im Foto (auch hochkant), probiert die Drehungen und liest nur diesen Bereich. Ecken von A4 und Umschlag lassen sich unten per Ziehen korrigieren.'
+                    : 'Fest schneidet einen festen Bereich nach der Lage-Auswahl unten zu – nur sinnvoll, wenn das Adressfenster immer gleich liegt.'}
                 </p>
               </div>
               <div className="mt-3">
@@ -2413,8 +2715,8 @@ export default function App() {
                 />
                 <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
                   {editMode === 'aus'
-                    ? 'Erkannte Kanten werden angezeigt: blau = DIN A4, gestrichelt = Umschlag, violett = gefundene Adresse. Zum Korrigieren oben die Kontur wählen und Eckpunkte im Foto ziehen.'
-                    : 'Zieh die Eckpunkte der gewählten Kontur im Foto an die richtige Stelle – Vorschau und Erkennung übernehmen die Änderung sofort.'}
+                    ? 'Erkannte Kanten: blau = DIN A4 (Referenz zum Entzerren/Messen), grün = Briefumschlag darauf, Adresse = grün/orange umrandet. Zum Korrigieren Kontur wählen und Ecken im Foto ziehen – die Kontur hängt dann an deinen Punkten und wird für Vorschau, Messung und OCR benutzt.'
+                    : 'Zieh die Eckpunkte der gewählten Kontur im Foto an die richtige Stelle. A4-Ecken neu ziehen entzerrt das Bild sofort neu; die Umschlag-Kontur bleibt an deinen Punkten hängen (wird nicht mehr automatisch überschrieben).'}
                 </p>
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
                   {editMode === 'a4' && !a4Quad && (
@@ -2424,11 +2726,14 @@ export default function App() {
                       A4-Viereck setzen
                     </button>
                   )}
-                  {editMode === 'brief' && !envelope && (
+                  {editMode === 'brief' && !envelopeQuad && !envelope && (
                     <button type="button"
-                      onClick={() => setEnvelope({ x: 0.15, y: 0.15, w: 0.7, h: 0.7 })}
+                      onClick={() => {
+                        setEnvelopeQuad([{ x: 0.15, y: 0.15 }, { x: 0.85, y: 0.15 }, { x: 0.85, y: 0.85 }, { x: 0.15, y: 0.85 }]);
+                        setEnvelope({ x: 0.15, y: 0.15, w: 0.7, h: 0.7 });
+                      }}
                       className="min-h-[48px] rounded-xl border px-3 text-[13px] font-extrabold" style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
-                      Umschlag-Rechteck setzen
+                      Umschlag-Kontur setzen
                     </button>
                   )}
                   {editMode === 'adresse' && !manualAddrRect && (
@@ -2501,14 +2806,7 @@ export default function App() {
                   <p className="mt-2 text-[12px] font-semibold leading-snug" role="status">{whiteMsg}</p>
                 )}
               </div>
-              <button
-                type="button" disabled={ocrBusy} onClick={() => void tryEngine()}
-                className="mt-3 flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl text-[16px] font-extrabold text-white shadow-md"
-                style={{ background: 'linear-gradient(90deg, var(--blue-dark), var(--blue))' }}
-              >
-                <ScanLine size={20} aria-hidden />
-                {ocrBusy ? 'OCR läuft …' : engine === 'manuell' ? 'Text analysieren' : 'Adresse lesen'}
-              </button>
+              </details>
               {engineMsg && (
                 <p className="fade-up mt-3 flex items-start gap-2 rounded-xl bg-white/80 p-3 text-[14px] font-semibold leading-snug" role="alert">
                   <AlertTriangle size={18} className="mt-px shrink-0" style={{ color: 'var(--red)' }} aria-hidden />
@@ -3184,6 +3482,52 @@ export default function App() {
                   </ul>
                 </div>
               )}
+              <div className="mt-3 rounded-xl p-3" style={{ background: 'var(--blue-soft)' }} role="status">
+                <p className="flex flex-wrap items-center gap-2 text-[13px] font-extrabold">
+                  Gelernte Zeichen-Korrekturen (Mini-Lernmodell)
+                  {lernModell.gesamt > 0 && (
+                    <button type="button"
+                      onClick={() => { clearLernModell(); setLernModell(loadLernModell()); }}
+                      className="ml-auto min-h-[40px] rounded-lg border px-3 text-[12px] font-extrabold"
+                      style={{ borderColor: 'var(--line)', background: '#fff', color: 'var(--red)' }}>
+                      Zurücksetzen
+                    </button>
+                  )}
+                </p>
+                <p className="mt-0.5 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                  Beim Speichern lernt die App, welche Zeichen die OCR bei dir immer wieder falsch liest
+                  (z. B. 8 statt 9). Ab 2× Korrektur werden diese Ersetzungen bei Vorschlägen bevorzugt –
+                  korrigiert wird trotzdem nie automatisch. Lokal gespeichert, {lernModell.gesamt} gelernte Ersetzungen.
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button type="button" onClick={exportLernJson} disabled={lernModell.gesamt === 0 && aliasSuggestions.length === 0}
+                    className="min-h-[44px] rounded-lg px-3 text-[13px] font-extrabold text-white disabled:opacity-50" style={{ background: 'var(--blue)' }}>
+                    Gelerntes exportieren (JSON)
+                  </button>
+                  <button type="button" onClick={exportLernCsv} disabled={lernModell.gesamt === 0}
+                    className="min-h-[44px] rounded-lg px-3 text-[13px] font-extrabold text-white disabled:opacity-50" style={{ background: 'var(--blue)' }}>
+                    Verwechslungen als CSV
+                  </button>
+                  <label className="flex min-h-[44px] cursor-pointer items-center rounded-lg border px-3 text-[13px] font-extrabold"
+                    style={{ borderColor: 'var(--line)', background: '#fff', color: 'var(--blue-deep)' }}>
+                    <Download size={15} aria-hidden />&nbsp; Gelerntes importieren (JSON/CSV)
+                    <input type="file" accept=".json,.csv,application/json,text/csv" className="sr-only"
+                      onChange={(e) => { void importLernFile(e.target.files?.[0] ?? null); e.target.value = ''; }} />
+                  </label>
+                </div>
+                {lernMsg && <p className="mt-1.5 text-[12px] font-semibold" role="status">{lernMsg}</p>}
+                {topVerwechslungen(lernModell).length > 0 ? (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {topVerwechslungen(lernModell).map((v) => (
+                      <span key={`${v.falsch}-${v.richtig}`} className="rounded-lg bg-white/80 px-2 py-1 text-[13px] font-bold">
+                        {v.falsch} → {v.richtig} · {v.anzahl}×
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="mt-1 text-[12px]">Noch nichts gelernt – speichere einen Fall mit korrigierter Adresse.</p>
+                )}
+              </div>
               <ul className="mt-3 space-y-1.5 text-[14px]">
                 {directory.slice(0, 30).map((e) => (
                   <li key={`${e.plz}-${e.strasse}`} className="flex flex-wrap items-baseline gap-x-2">

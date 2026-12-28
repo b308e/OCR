@@ -1,4 +1,4 @@
-const CACHE = 'ocr-erfassung-v5';
+const CACHE = 'ocr-erfassung-v6';
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') self.skipWaiting();
 });

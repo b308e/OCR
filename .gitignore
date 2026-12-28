@@ -10,3 +10,6 @@ dist
 # Lokale BW-Adressdatenbank (OpenStreetMap, nur Adressen) – wird NICHT eingecheckt,
 # nur ihre Beschreibung liegt im Repo (docs/ADRESSDATENBANK.md)
 /public/adressen/
+# PLZ-Adressdaten werden lokal bereitgestellt und NICHT gepusht
+/public/ocr/
+/public/ocr.zip
