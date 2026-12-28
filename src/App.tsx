@@ -1370,6 +1370,8 @@ export default function App() {
   useEffect(() => { localStorage.setItem(`${LS_PREFIX}rotation`, String(manualRotate)); }, [manualRotate]);
   const [editMode, setEditMode] = useState<'aus' | 'a4' | 'brief' | 'adresse'>('aus');
   const [manualAddrRect, setManualAddrRect] = useState<RectFrac | null>(null);
+  /** Ausschluss-Fenster (rot): Wörter darin werden vom OCR-Text ausgenommen (z. B. Absender oben links). */
+  const [excludeRect, setExcludeRect] = useState<RectFrac | null>(null);
   const [processedPreview, setProcessedPreview] = useState('');
   const [photoSize, setPhotoSize] = useState<{ w: number; h: number } | null>(null);
   const [locatedRotationSaved, setLocatedRotationSaved] = useState(0);
@@ -1991,8 +1993,14 @@ export default function App() {
           if (!w.bbox) return false;
           const cx = ((w.bbox.x0 + w.bbox.x1) / 2) / locatedCanvas.w;
           const cy = ((w.bbox.y0 + w.bbox.y1) / 2) / locatedCanvas.h;
-          return cx >= locatedFrameRect.x && cx <= locatedFrameRect.x + locatedFrameRect.w
-            && cy >= locatedFrameRect.y && cy <= locatedFrameRect.y + locatedFrameRect.h;
+          if (cx < locatedFrameRect.x || cx > locatedFrameRect.x + locatedFrameRect.w
+            || cy < locatedFrameRect.y || cy > locatedFrameRect.y + locatedFrameRect.h) return false;
+          // Ausschluss-Fenster (rot): Wörter darin (z. B. Absender oben links) herausnehmen
+          if (excludeRect) {
+            const ex = excludeRect;
+            if (cx >= ex.x && cx <= ex.x + ex.w && cy >= ex.y && cy <= ex.y + ex.h) return false;
+          }
+          return true;
         });
         const sorted = [...inRect].sort((a, b) => {
           const ay = a.bbox?.y0 ?? 0; const by = b.bbox?.y0 ?? 0;
@@ -2408,7 +2416,7 @@ export default function App() {
   };
 
   // Eckpunkt einer Kontur per Ziehen verschieben (Koordinaten in Bild-Bruchteilen)
-  const startDrag = (kind: 'a4' | 'brief' | 'adresse', idx: number) =>
+  const startDrag = (kind: 'a4' | 'brief' | 'adresse' | 'exclude', idx: number) =>
     (e: React.PointerEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -2434,15 +2442,17 @@ export default function App() {
             return n;
           });
           setEnvelope((prev) => (prev ? withRectCorner(prev, idx, x, y) : prev));
-        } else {
+        } else if (kind === 'adresse') {
           setManualAddrRect((prev) => (prev ? withRectCorner(prev, idx, x, y) : prev));
+        } else {
+          // Ausschluss-Fenster (rot) per Ecke ziehen
+          setExcludeRect((prev) => (prev ? withRectCorner(prev, idx, x, y) : prev));
         }
       };
       const up = () => window.removeEventListener('pointermove', move);
       window.addEventListener('pointermove', move);
       window.addEventListener('pointerup', up, { once: true });
     };
-
   // Live-Vorschau des verarbeiteten OCR-Bildes bei jeder Schalter-Änderung aktualisieren
   const refreshProcessedPreview = async () => {
     if (!photoFile) return;
@@ -2546,7 +2556,7 @@ export default function App() {
   const overlayAddrRect: RectFrac | null = manualAddrRect ?? detectedRect
     ?? (cropMode === 'fest' && refMode !== 'a4' ? effectiveCropFractions(position, envelope) : null);
 
-  const renderHandles = (kind: 'a4' | 'brief' | 'adresse', corners: { x: number; y: number }[]) =>
+  const renderHandles = (kind: 'a4' | 'brief' | 'adresse' | 'exclude', corners: { x: number; y: number }[]) =>
     corners.map((p, i) => (
       <button
         key={`${kind}-${i}`}
@@ -2672,9 +2682,21 @@ export default function App() {
                       </span>
                     </div>
                   )}
+                  {excludeRect && (
+                    <div className="pointer-events-none absolute border-4 border-dashed" style={{
+                      left: `${excludeRect.x * 100}%`, top: `${excludeRect.y * 100}%`,
+                      width: `${excludeRect.w * 100}%`, height: `${excludeRect.h * 100}%`,
+                      borderColor: '#ea580c', background: 'rgba(234,88,12,.12)',
+                    }}>
+                      <span className="absolute left-1 top-1 rounded bg-white/90 px-1.5 py-0.5 text-[11px] font-extrabold" style={{ color: '#ea580c' }}>
+                        Ausschluss (rot){editMode === 'adresse' ? ' – Ecken ziehen' : ''}
+                      </span>
+                    </div>
+                  )}
                   {editMode === 'a4' && a4Quad && renderHandles('a4', a4Quad)}
                   {editMode === 'brief' && (envelopeQuad ?? (envelope ? rectCorners(envelope) : null)) && renderHandles('brief', envelopeQuad ?? rectCorners(envelope as RectFrac))}
                   {editMode === 'adresse' && manualAddrRect && renderHandles('adresse', rectCorners(manualAddrRect))}
+                  {editMode === 'adresse' && excludeRect && renderHandles('exclude', rectCorners(excludeRect))}
                 </div>
               )}
               {processedPreview && (
@@ -2806,11 +2828,20 @@ export default function App() {
                     </button>
                   )}
                   {editMode === 'adresse' && !manualAddrRect && (
-                    <button type="button"
-                      onClick={() => setManualAddrRect(effectiveCropFractions(position, envelope))}
-                      className="min-h-[48px] rounded-xl border px-3 text-[13px] font-extrabold" style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
-                      Adressbereich hier setzen
-                    </button>
+                    <>
+                      <button type="button"
+                        onClick={() => setManualAddrRect(effectiveCropFractions(position, envelope))}
+                        className="min-h-[48px] rounded-xl border px-3 text-[13px] font-extrabold" style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
+                        Adressbereich hier setzen
+                      </button>
+                      {detectedRect && (
+                        <button type="button"
+                          onClick={() => setManualAddrRect(detectedRect)}
+                          className="min-h-[48px] rounded-xl border px-3 text-[13px] font-extrabold" style={{ borderColor: 'var(--line)', color: 'var(--blue)' }}>
+                          Erkanntes (grünes) Fenster übernehmen und bearbeiten
+                        </button>
+                      )}
+                    </>
                   )}
                   {manualAddrRect && (
                     <button type="button" onClick={() => setManualAddrRect(null)}
@@ -2818,6 +2849,19 @@ export default function App() {
                       Manuellen Adressbereich löschen
                     </button>
                   )}
+                  <div className="mt-2">
+                    <button type="button"
+                      onClick={() => setExcludeRect(effectiveCropFractions(position, envelope))}
+                      className="min-h-[44px] rounded-xl border px-3 text-[12px] font-extrabold" style={{ borderColor: '#ea580c', color: '#ea580c' }}>
+                      {excludeRect ? 'Rotes Ausschluss-Fenster neu setzen' : 'Rotes Ausschluss-Fenster setzen (z. B. Absender)'}
+                    </button>
+                    {excludeRect && (
+                      <button type="button" onClick={() => setExcludeRect(null)}
+                        className="min-h-[44px] rounded-xl border px-3 text-[12px] font-extrabold" style={{ borderColor: '#ea580c', color: '#ea580c' }}>
+                        Rotes Fenster löschen
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
               <div className="mt-3">
