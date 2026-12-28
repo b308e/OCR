@@ -1,8 +1,10 @@
 /* Lokale BW-Adressdatenbank (nur Adressen, aus OpenStreetMap gefiltert).
-   Die Datendateien selbst liegen NICHT im Git (siehe docs/ADRESSDATENBANK.md),
-   sie werden automatisch pro PLZ-Bereich neben der App geladen
-   (adressen/bw-<PLZ3>.csv.gz), im Browser zwischengespeichert (IndexedDB)
-   und stehen danach auch offline zur Verfügung.
+   Das vorgegebene Verzeichnis ist die Referenz für den Abgleich. Die Dateien
+   liegen NICHT im Git (siehe docs/ADRESSDATENBANK.md), sondern werden vom
+   Bereitsteller neben der App abgelegt: ocr/bw-<PLZ3>.csv.gz (Fallback:
+   adressen/...). Geladen wird nur, was eine erkannte PLZ braucht – der
+   Bereich kommt in den RAM, wird in IndexedDB zwischengespeichert und steht
+   danach auch offline zur Verfügung. Erstes Entpacken (.gz) kann dauern.
    Format je Zeile: plz;ort;strasse;hausnummer;breitengrad;laengengrad
    Adressdaten © OpenStreetMap-Mitwirkende (ODbL). */
 
@@ -114,11 +116,34 @@ export function extractPlz(text: string): string | null {
   return null;
 }
 
-/** Adressdaten für den PLZ-Bereich (erste 3 Stellen) laden: RAM → IndexedDB → Server. */
-export function loadPrefix(prefix3: string): Promise<AdressEntry[]> {
+/** Alle verschiedenen 5-stelligen PLZ im Text (Absender-PLZ kann vor der Empfänger-PLZ stehen). */
+export function extractPlzAll(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/(?:^|[^0-9])([0-9]{5})(?:[^0-9]|$)/g)) {
+    if (!out.includes(m[1])) out.push(m[1]);
+  }
+  return out;
+}
+
+/** RAM-Cache begrenzen (älteste Bereiche raus) – nur wenige Bereiche gleichzeitig im Speicher. */
+const MEMORY_MAX_PREFIXES = 8;
+function remember(key: string, entries: AdressEntry[]) {
+  memory.delete(key); // LRU: zuletzt genutzter Bereich ans Ende
+  memory.set(key, entries);
+  while (memory.size > MEMORY_MAX_PREFIXES) {
+    const oldest = memory.keys().next().value as string | undefined;
+    if (!oldest) break;
+    memory.delete(oldest);
+  }
+}
+
+export type LadePhase = 'laden' | 'entpacken';
+
+/** Adressdaten für den PLZ-Bereich (erste 3 Stellen) laden: RAM → IndexedDB → Server (ocr/, sonst adressen/). */
+export function loadPrefix(prefix3: string, onPhase?: (phase: LadePhase) => void): Promise<AdressEntry[]> {
   const key = `bw-${prefix3}`;
   const hit = memory.get(key);
-  if (hit) return Promise.resolve(hit);
+  if (hit) { remember(key, hit); return Promise.resolve(hit); }
   const running = pending.get(key);
   if (running) return running;
 
@@ -126,22 +151,30 @@ export function loadPrefix(prefix3: string): Promise<AdressEntry[]> {
     const cached = await idbGet(storageKey(key));
     if (cached !== undefined) {
       const entries = parseAdressCsv(cached);
-      memory.set(key, entries);
+      remember(key, entries);
       return entries;
     }
-    const url = `${import.meta.env.BASE_URL}adressen/${key}.csv.gz`;
-    const res = await fetch(url, { cache: 'force-cache' });
-    if (!res.ok) {
+    onPhase?.('laden');
+    let res: Response | null = null;
+    let lastStatus = 0;
+    for (const ordner of ['ocr', 'adressen']) {
+      res = await fetch(`${import.meta.env.BASE_URL}${ordner}/${key}.csv.gz`, { cache: 'force-cache' });
+      if (res.ok) break;
+      lastStatus = res.status;
+      res = null;
+    }
+    if (!res) {
       throw new Error(
-        `Adressdatei ${key}.csv.gz nicht gefunden (HTTP ${res.status}). ` +
-        'Sie muss neben der App im Ordner „adressen“ liegen – oder die Datei unten manuell wählen.',
+        `Adressdatei ${key}.csv.gz nicht gefunden (HTTP ${lastStatus}). ` +
+        'Sie muss neben der App im Ordner „ocr“ (oder „adressen“) liegen – oder die Datei unten manuell wählen.',
       );
     }
+    onPhase?.('entpacken');
     const text = await gunzipText(await res.blob());
     await idbSet(storageKey(key), text);
     try { await navigator.storage?.persist(); } catch { /* optional */ }
     const entries = parseAdressCsv(text);
-    memory.set(key, entries);
+    remember(key, entries);
     return entries;
   })();
 
@@ -164,7 +197,7 @@ export async function loadCachedEntries(): Promise<{ entries: AdressEntry[]; pre
     const text = await idbGet(storedKey);
     if (text !== undefined) {
       const parsed = parseAdressCsv(text);
-      memory.set(key, parsed);
+      remember(key, parsed);
       entries.push(...parsed);
     }
   }

@@ -6,7 +6,7 @@ import {
   PenLine, RefreshCw, Ruler, Mail, Layers, Eye, Database, MapPin, BarChart3, QrCode, Share2,
 } from 'lucide-react';
 import {
-  extractPlz, loadCachedEntries, loadManualFile, loadPrefix, nominatimFallback,
+  extractPlzAll, loadCachedEntries, loadManualFile, loadPrefix, nominatimFallback,
   type AdressEntry,
 } from './adressDB';
 import QRCode from 'react-qr-code';
@@ -102,7 +102,7 @@ interface ParseResult {
 }
 interface ParseOpts { similarActive?: boolean; foil?: boolean; senderSeparated?: boolean; learned?: LernModell | null }
 
-function parseAddress(
+export function parseAddress(
   rawInput: string,
   opts: ParseOpts = {},
   directory: DirEntry[] = BASE_DIRECTORY,
@@ -383,9 +383,22 @@ function parseAddress(
 
   const sevOf = (s: Status) => (s === 'UNKLAR' ? 3 : s === 'VORSCHLAG' ? 2 : 0);
   const worst = Math.max(...fields.filter((f) => f.percent !== null).map((f) => sevOf(f.status)), 0);
-  const overall: Status = worst >= 3 ? 'UNKLAR' : worst >= 2 ? 'VORSCHLAG' : 'AUTO';
+  let overall: Status = worst >= 3 ? 'UNKLAR' : worst >= 2 ? 'VORSCHLAG' : 'AUTO';
   const scored = fields.filter((f) => f.percent !== null);
   let overallPercent = Math.round(scored.reduce((s, f) => s + (f.percent ?? 0), 0) / Math.max(1, scored.length));
+  // 80%-Trefferregel: Das Verzeichnis ist die Referenz. Sitzen die Kernfelder
+  // (PLZ, Ort, Straße) im Verzeichnis und erreicht das Gesamtmittel ≥ 80 %,
+  // gilt der Brief als Treffer – auch wenn ein Nebenfeld schwächelt (z. B.
+  // Hausnummer in OSM nicht enthalten oder ähnliche Straße). Einzelstatus
+  // der Felder bleiben sichtbar; ohne Kern-Treffer bleibt es UNKLAR.
+  const kernOk = (['plz', 'ort', 'strasse'] as const).every((k) => {
+    const f = fields.find((x) => x.key === k);
+    return f && f.status !== 'UNKLAR';
+  });
+  if (overall !== 'AUTO' && kernOk && overallPercent >= 80) {
+    overall = 'AUTO';
+    reasons.push({ sev: 4, text: `Treffer nach 80%-Regel (Gesamt ${overallPercent} %, PLZ/Ort/Straße im Verzeichnis).` });
+  }
   if (overall === 'UNKLAR') overallPercent = Math.min(overallPercent, 64);
   if (overall === 'VORSCHLAG') overallPercent = Math.min(overallPercent, 86);
   reasons.sort((a, b) => b.sev - a.sev);
@@ -1420,11 +1433,15 @@ export default function App() {
       try {
         const cached = await loadCachedEntries();
         if (cached.entries.length > 0) {
+          const neu = cached.prefixes.filter((p) => !osmLoadedRef.current.has(p));
           cached.prefixes.forEach((p) => osmLoadedRef.current.add(p));
           setOsmEntries(cached.entries);
           setOsmStatus(
-            `Lokale BW-Adressdaten geladen (${cached.prefixes.join(', ')}). ` +
-            'Weitere PLZ-Bereiche werden bei Bedarf automatisch nachgeladen.',
+            neu.length > 0
+              ? `Neu in der Adressdatenbank: ${neu.join(', ')} geladen (${cached.entries.length} Straßenabschnitte). ` +
+                'Weitere PLZ-Bereiche werden bei Bedarf automatisch nachgeladen.'
+              : `Lokale BW-Adressdaten geladen (${cached.prefixes.join(', ')}). ` +
+                'Weitere PLZ-Bereiche werden bei Bedarf automatisch nachgeladen.',
           );
         }
       } catch { /* ohne Cache: automatisches Laden beim ersten Abgleich */ }
@@ -1604,43 +1621,71 @@ export default function App() {
     ? (Number(widthMm) > Number(heightMm) ? 'quer' : Number(widthMm) < Number(heightMm) ? 'hoch' : 'quadratisch')
     : orientation;
 
-  // BW-Adressdaten zur PLZ im Text automatisch (nach)laden; gibt die frisch geladenen Einträge zurück
+  // BW-Adressdaten zu den PLZ im Text automatisch (nach)laden.
+  // Referenz-Verzeichnis: Es wird nur geladen, was gebraucht wird – Bereich
+  // für Bereich in den RAM (begrenzt auf die letzten 6), persistent in
+  // IndexedDB. Absender-PLZ im Text lädt ihren Bereich mit, die Empfänger-PLZ
+  // wird dadurch nicht mehr "übersehen".
+  function pruneOsmEntries(all: AdressEntry[]): AdressEntry[] {
+    const order: string[] = [];
+    for (const e of all) {
+      const p = e.plz.slice(0, 3);
+      if (!order.includes(p)) order.push(p);
+    }
+    const keep = new Set(order.slice(-6));
+    return all.filter((e) => keep.has(e.plz.slice(0, 3)));
+  };
+
   const ensureOsmForText = async (text: string): Promise<AdressEntry[] | null> => {
-    const plz = extractPlz(text);
-    if (!plz) return null;
-    const prefix = plz.slice(0, 3);
-    const key = `bw-${prefix}`;
-    if (osmLoadedRef.current.has(key)) return null;
-    osmLoadedRef.current.add(key); // vor await setzen: keine Doppel-Ladung bei schnellen Tastenschlägen
-    setOsmStatus(`BW-Adressdaten für PLZ ${plz} werden geladen …`);
-    try {
-      const entries = await loadPrefix(prefix);
-      setOsmEntries((prev) => [...prev, ...entries]);
+    const plzs = extractPlzAll(text).slice(0, 3);
+    if (plzs.length === 0) return null;
+    const todo = plzs.filter((plz) => !osmLoadedRef.current.has(`bw-${plz.slice(0, 3)}`));
+    if (todo.length === 0) return null;
+    const freshAll: AdressEntry[] = [];
+    const geladen: string[] = [];
+    let letzterFehler: string | null = null;
+    for (const plz of todo) {
+      const prefix = plz.slice(0, 3);
+      const key = `bw-${prefix}`;
+      osmLoadedRef.current.add(key); // vor await: keine Doppel-Ladung bei schnellen Tastenschlägen
+      setOsmStatus(`Adressdaten für PLZ ${plz} werden geladen …`);
+      try {
+        const entries = await loadPrefix(prefix, (phase) => {
+          setOsmStatus(phase === 'entpacken'
+            ? `Adressdaten ${prefix} werden entpackt (erstes Mal kann einen Moment dauern) …`
+            : `Adressdaten für PLZ ${plz} werden geladen …`);
+        });
+        freshAll.push(...entries);
+        geladen.push(plz);
+      } catch (e) {
+        osmLoadedRef.current.delete(key);
+        letzterFehler = e instanceof Error ? e.message : String(e);
+      }
+    }
+    if (geladen.length > 0) {
+      setOsmEntries((prev) => pruneOsmEntries([...prev, ...freshAll]));
       setOsmStatus(
-        `BW-Adressdaten ${plz.slice(0, 3)} geladen (${entries.length} Straßenabschnitte). ` +
-        '© OpenStreetMap-Mitwirkende (ODbL).',
+        `Neu in der Adressdatenbank: ${geladen.map((p) => p.slice(0, 3)).join(', ')} geladen (${freshAll.length} Straßenabschnitte) – ` +
+        'diese PLZ-Bereiche liegen jetzt im RAM. © OpenStreetMap-Mitwirkende (ODbL).',
       );
-      return entries;
-    } catch (e) {
-      // Keine BW-Datei für diese PLZ (z. B. außerhalb Baden-Württembergs):
-      // einmalig Nominatim (OSM online) als Fallback fragen.
+      return freshAll;
+    }
+    if (letzterFehler) {
+      // Keine lokale Datei für diese Bereiche: einmalig Nominatim (OSM online) als Fallback.
       try {
         const online = await nominatimFallback(text);
         if (online.length > 0) {
-          setOsmEntries((prev) => [...prev, ...online]);
+          setOsmEntries((prev) => pruneOsmEntries([...prev, ...online]));
           setOsmStatus(
-            `Keine BW-Adressdatei für PLZ ${plz} – ${online.length} Treffer von Nominatim (OSM online). ` +
+            `Keine lokale Adressdatei für PLZ ${todo.join(', ')} – ${online.length} Treffer von Nominatim (OSM online). ` +
             '© OpenStreetMap-Mitwirkende (ODbL).',
           );
           return online;
         }
       } catch { /* Fallback fehlgeschlagen: unten Fehlermeldung zeigen */ }
-      osmLoadedRef.current.delete(key);
-      setOsmStatus(
-        `BW-Adressdaten nicht geladen: ${e instanceof Error ? e.message : String(e)}`,
-      );
-      return null;
+      setOsmStatus(`Adressdaten nicht geladen: ${letzterFehler}`);
     }
+    return null;
   };
 
   // Während des Tippens/OCR: PLZ erkennen und Daten im Hintergrund bereitstellen
@@ -2416,9 +2461,12 @@ export default function App() {
     try {
       const { entries, persisted } = await loadManualFile(file);
       osmLoadedRef.current.add('manual');
+      const neu = [...new Set(entries.map((e) => e.plz.slice(0, 3)))].filter((p) => !osmLoadedRef.current.has(p));
+      neu.forEach((p) => osmLoadedRef.current.add(p));
       setOsmEntries((prev) => [...prev, ...entries]);
       setOsmStatus(
         `Adressdatei eingelesen: ${entries.length} Straßenabschnitte` +
+        (neu.length > 0 ? ` – Neu in der Adressdatenbank: ${neu.join(', ')}` : '') +
         (persisted ? ' (lokal gespeichert, offline verfügbar).' : ' (nur für diese Sitzung im RAM).'),
       );
     } catch (e) {
