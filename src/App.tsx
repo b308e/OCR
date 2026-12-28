@@ -549,7 +549,7 @@ const TAGS = ['Unschärfe', 'Folienreflexion', 'Stempel', 'Absender', 'Fenster',
 interface Rec { id: string; value: Record<string, unknown>; created_at: string; updated_at: string }
 
 const LS_PREFIX = 'ocr-videocodierung:';
-const APP_VERSION = '0.1.4'; // bei jedem 0.x-Schritt zusammen mit package.json erhöhen
+const APP_VERSION = '0.1.5'; // bei jedem 0.x-Schritt zusammen mit package.json erhöhen
 function readCollection(collection: string): Rec[] {
   try { return JSON.parse(localStorage.getItem(LS_PREFIX + collection) ?? '[]') as Rec[]; }
   catch { return []; }
