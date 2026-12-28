@@ -100,7 +100,22 @@ interface ParseResult {
   lines: Segment[][]; blockLines: string[];
   secondCandidate: string | null;
 }
-interface ParseOpts { similarActive?: boolean; foil?: boolean; senderSeparated?: boolean; learned?: LernModell | null }
+export type DbMatchMode = 'sicher' | 'wahrscheinlich' | 'schwächer' | 'none';
+interface ParseOpts { similarActive?: boolean; foil?: boolean; senderSeparated?: boolean; learned?: LernModell | null; dbMatchMode?: DbMatchMode }
+
+/** Schwelle (Gesamt-Schnitt in %) für die 80%-Trefferregel des Verzeichnisses. null = nie. */
+const DB_MATCH_THRESHOLD: Record<DbMatchMode, number | null> = {
+  sicher: 100,
+  wahrscheinlich: 80,
+  schwächer: 0,
+  none: null,
+};
+const DB_MATCH_LABEL: Record<DbMatchMode, string> = {
+  sicher: 'sicher (≥ 100 %)',
+  wahrscheinlich: 'wahrscheinlich (≥ 80 %)',
+  schwächer: 'schwächer (≥ 0 %)',
+  none: 'keine',
+};
 
 export function parseAddress(
   rawInput: string,
@@ -108,6 +123,8 @@ export function parseAddress(
   directory: DirEntry[] = BASE_DIRECTORY,
   aliases: Alias[] = BASE_ALIASES,
 ): ParseResult {
+  const dbMatchMode = opts.dbMatchMode ?? 'wahrscheinlich';
+  const dbThreshold = DB_MATCH_THRESHOLD[dbMatchMode];
   const toks = tokenize(rawInput);
   const normalized = toks.map((t) => t.norm).join(' ');
   const errors: string[] = [];
@@ -386,18 +403,19 @@ export function parseAddress(
   let overall: Status = worst >= 3 ? 'UNKLAR' : worst >= 2 ? 'VORSCHLAG' : 'AUTO';
   const scored = fields.filter((f) => f.percent !== null);
   let overallPercent = Math.round(scored.reduce((s, f) => s + (f.percent ?? 0), 0) / Math.max(1, scored.length));
-  // 80%-Trefferregel: Das Verzeichnis ist die Referenz. Sitzen die Kernfelder
-  // (PLZ, Ort, Straße) im Verzeichnis und erreicht das Gesamtmittel ≥ 80 %,
-  // gilt der Brief als Treffer – auch wenn ein Nebenfeld schwächelt (z. B.
-  // Hausnummer in OSM nicht enthalten oder ähnliche Straße). Einzelstatus
-  // der Felder bleiben sichtbar; ohne Kern-Treffer bleibt es UNKLAR.
+  // Trefferregel des Verzeichnisses (eigene Einstellung): Ist das Verzeichnis
+  // die Referenz und liegen die Kernfelder (PLZ, Ort, Straße) im Verzeichnis,
+  // gilt der Brief bei Bedarf als Treffer – auch wenn ein Nebenfeld
+  // schwächelt (z. B. Hausnummer in OSM nicht enthalten oder ähnliche
+  // Straße). Einzelstatus der Felder bleiben sichtbar; ohne Kern-Treffer
+  // bleibt es UNKLAR.
   const kernOk = (['plz', 'ort', 'strasse'] as const).every((k) => {
     const f = fields.find((x) => x.key === k);
     return f && f.status !== 'UNKLAR';
   });
-  if (overall !== 'AUTO' && kernOk && overallPercent >= 80) {
+  if (overall !== 'AUTO' && kernOk && dbThreshold !== null && overallPercent >= dbThreshold) {
     overall = 'AUTO';
-    reasons.push({ sev: 4, text: `Treffer nach 80%-Regel (Gesamt ${overallPercent} %, PLZ/Ort/Straße im Verzeichnis).` });
+    reasons.push({ sev: 4, text: `Treffer nach ${DB_MATCH_LABEL[dbMatchMode]} (Gesamt ${overallPercent} %, PLZ/Ort/Straße im Verzeichnis).` });
   }
   if (overall === 'UNKLAR') overallPercent = Math.min(overallPercent, 64);
   if (overall === 'VORSCHLAG') overallPercent = Math.min(overallPercent, 86);
@@ -1313,6 +1331,9 @@ export default function App() {
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrStatus, setOcrStatus] = useState('');
   const [testOpts, setTestOpts] = useState<ParseOpts>({});
+  // Trefferregel des Verzeichnisses (Referenz): wie stark der Fall
+  // „Treffer“ durch den Verzeichnisabgleich werden darf.
+  const [dbMatchMode, setDbMatchMode] = useState<DbMatchMode>('wahrscheinlich');
   // Bildverarbeitung & Ablauf (Auswahl in der App, wird lokal gespeichert)
   const [preprocess, setPreprocess] = useState<PreprocessMode>(() => {
     const v = localStorage.getItem(`${LS_PREFIX}preprocess`);
@@ -1598,12 +1619,12 @@ export default function App() {
   const [lernModell, setLernModell] = useState<LernModell>(() => loadLernModell());
   const [lernMsg, setLernMsg] = useState<string | null>(null);
   const result = useMemo(
-    () => parseAddress(rawText, { ...testOpts, learned: lernModell }, directory, aliases),
-    [rawText, testOpts, directory, aliases, lernModell],
+    () => parseAddress(rawText, { ...testOpts, dbMatchMode, learned: lernModell }, directory, aliases),
+    [rawText, testOpts, dbMatchMode, directory, aliases, lernModell],
   );
   const testResult = useMemo(
-    () => parseAddress(activeTest.raw, activeTest, directory, aliases),
-    [activeTest, directory, aliases],
+    () => parseAddress(activeTest.raw, { ...activeTest, dbMatchMode }, directory, aliases),
+    [activeTest, dbMatchMode, directory, aliases],
   );
 
   const estimate = useMemo(() => estimateFormat(
@@ -1698,7 +1719,7 @@ export default function App() {
   const analyzeText = async (text: string) => {
     const fresh = await ensureOsmForText(text);
     const dirForParse = fresh ? mergeEntries(directory, fresh) : directory;
-    setCorrected(correctedFrom(parseAddress(text, { ...testOpts, learned: lernModell }, dirForParse, aliases)));
+    setCorrected(correctedFrom(parseAddress(text, { ...testOpts, dbMatchMode, learned: lernModell }, dirForParse, aliases)));
     setSaveMsg(null);
     saveKey.current = newKey();
     setTab('ergebnis');
@@ -2686,7 +2707,7 @@ export default function App() {
               </button>
               <details className="mt-3 rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: 'rgba(255,255,255,.6)' }}>
                 <summary className="cursor-pointer text-[14px] font-extrabold" style={{ color: 'var(--blue-deep)' }}>
-                  Erweiterte Einstellungen (Engine, Drehung, Kanten, A4-Referenz, Weißabgleich)
+                  Erweiterte Einstellungen (Engine, Drehung, Kanten, A4-Referenz, Weißabgleich, Trefferregel)
                 </summary>
               <div className="mt-3">
                 <Chips
@@ -2853,6 +2874,24 @@ export default function App() {
                 {whiteMsg && (
                   <p className="mt-2 text-[12px] font-semibold leading-snug" role="status">{whiteMsg}</p>
                 )}
+              </div>
+              <div className="mt-3">
+                <Chips
+                  label="Trefferregel (Verzeichnis als Referenz)"
+                  value={dbMatchMode}
+                  onChange={(v) => setDbMatchMode(v as DbMatchMode)}
+                  options={[
+                    { v: 'sicher', label: 'sicher – nur volle Treffer (Gesamt ≥ 100 %)' },
+                    { v: 'wahrscheinlich', label: 'wahrscheinlich – ab 80 % Gesamt' },
+                    { v: 'schwächer', label: 'schwächer – ab 0 % Gesamt' },
+                    { v: 'none', label: 'keine – nie automatisch' },
+                  ]}
+                />
+                <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
+                  Der Verzeichnis-Abgleich ist die Referenz. Ist PLZ, Ort und Straße im Verzeichnis
+                  und erreicht das Gesamt der Kernfelder genug den gewählten Schwellen,
+                  gilt der Brief als Treffer – korrigiert wird trotzdem nie automatisch.
+                </p>
               </div>
               </details>
               {engineMsg && (
