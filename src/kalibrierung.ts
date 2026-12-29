@@ -5,7 +5,7 @@
      + Helligkeits-Raster gegen Vignettierung/ungleichmäßige Beleuchtung.
    Ein Schwarzbild-Abzug wird bewusst nicht angeboten: Ohne feste Belichtung
    (Browser/Foto-Auswahl) ist ein abgedecktes Foto nicht vergleichbar. */
-import { bestTextBlock, detectEnvelopeInPlane } from './textblock';
+import { bestTextBlock, findTextBlocks, detectEnvelopeInPlane } from './textblock';
 
 export interface Pt { x: number; y: number }
 /** TL, TR, BR, BL in Bruchteilen der Bildbreite/-höhe (0..1). */
@@ -301,6 +301,59 @@ export function detectTextWindow(
     w: (rx1 - rx0) * region.w,
     h: (ry1 - ry0) * region.h,
   };
+}
+
+/**
+ * Mehrere Textfenster-Kandidaten (nach Score sortiert): Wenn der beste Block
+ * kein Adressfenster ist (z. B. Papierkante/Sofa-Muster), probiert die App
+ * der Reihe nach die nächsten – gefiltert auf sich überschneidende Blöcke.
+ */
+export function detectTextWindows(
+  source: CanvasImageSource & { width: number; height: number },
+  region: RectFrac = { x: 0, y: 0, w: 1, h: 1 },
+  max = 3,
+): RectFrac[] {
+  const sw = (source as HTMLImageElement).naturalWidth || source.width;
+  const sh = (source as HTMLImageElement).naturalHeight || source.height;
+  if (!sw || !sh) return [];
+  const rw = Math.max(16, region.w * sw);
+  const rh = Math.max(16, region.h * sh);
+  const scale = Math.min(1, 1100 / Math.max(rw, rh));
+  const dw = Math.max(16, Math.round(rw * scale));
+  const dh = Math.max(16, Math.round(rh * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = dw; canvas.height = dh;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return [];
+  ctx.drawImage(source, region.x * sw, region.y * sh, rw, rh, 0, 0, dw, dh);
+  const data = ctx.getImageData(0, 0, dw, dh).data;
+  const gray = new Uint8Array(dw * dh);
+  for (let i = 0; i < dw * dh; i += 1) {
+    gray[i] = Math.round(0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2]);
+  }
+  const toRect = (b: { x: number; y: number; w: number; h: number }): RectFrac => {
+    const padX = Math.max(0.015, b.w * 0.08);
+    const padY = Math.max(0.012, b.h * 0.12);
+    const rx0 = Math.max(0, b.x - padX); const ry0 = Math.max(0, b.y - padY);
+    const rx1 = Math.min(1, b.x + b.w + padX); const ry1 = Math.min(1, b.y + b.h + padY);
+    return {
+      x: region.x + rx0 * region.w, y: region.y + ry0 * region.h,
+      w: (rx1 - rx0) * region.w, h: (ry1 - ry0) * region.h,
+    };
+  };
+  const out: RectFrac[] = [];
+  for (const b of findTextBlocks(gray, dw, dh)) {
+    const r = toRect(b);
+    const overlaps = out.some((o) => {
+      const ix = Math.max(0, Math.min(o.x + o.w, r.x + r.w) - Math.max(o.x, r.x));
+      const iy = Math.max(0, Math.min(o.y + o.h, r.y + r.h) - Math.max(o.y, r.y));
+      const inter = ix * iy;
+      return inter > 0.5 * Math.min(o.w * o.h, r.w * r.h);
+    });
+    if (!overlaps) out.push(r);
+    if (out.length >= max) break;
+  }
+  return out;
 }
 
 /**

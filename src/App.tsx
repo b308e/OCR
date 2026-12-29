@@ -12,7 +12,7 @@ import {
 import QRCode from 'react-qr-code';
 import {
   applyAutoWhiteGains, applyHomography, applyWhiteCalibration, captureWhiteCalibration, clearWhiteCalibration,
-  computeHomography, detectBrightQuad, detectEnvelopeInPlaneCanvas, detectTextWindow, estimateAutoWhiteGains, loadWhiteCalibration, measureRectMm,
+  computeHomography, detectBrightQuad, detectEnvelopeInPlaneCanvas, detectTextWindow, detectTextWindows, estimateAutoWhiteGains, loadWhiteCalibration, measureRectMm,
   saveWhiteCalibration, warpPerspective,
   type QuadFrac, type WhiteCalibration,
 } from './kalibrierung';
@@ -81,11 +81,60 @@ function mergeEntries(base: DirEntry[], extra: AdressEntry[]): DirEntry[] {
   return out;
 }
 
-interface Tok { raw: string; norm: string; used: boolean }
+interface Tok { raw: string; norm: string; used: boolean; line: number }
 function tokenize(raw: string): Tok[] {
-  const cleaned = raw.replace(/\b(DE|D)-(?=\d)/gi, '$1 ').replace(/,/g, ' ');
-  return cleaned.split(/\s+/).filter(Boolean)
-    .map((t) => ({ raw: t, norm: foldToken(t), used: false }));
+  const out: Tok[] = [];
+  raw.split(/\r?\n/).forEach((lineText, line) => {
+    const cleaned = lineText.replace(/\b(DE|D)-(?=\d)/gi, '$1 ').replace(/,/g, ' ');
+    for (const t of cleaned.split(/\s+/).filter(Boolean)) {
+      out.push({ raw: t, norm: foldToken(t), used: false, line });
+    }
+  });
+  return out;
+}
+
+/**
+ * Zeilenebene vor dem Token-Parsing (der Zeilenumbruch der OCR ist Information!):
+ * - Doppelte Zeile (gleicher Adressblock zweimal gelesen): frühere Kopie weg.
+ * - Absender: Adresse mit EIGENER PLZ-Zeile über dem Empfänger (Fensterbrief,
+ *   z. B. „Landratsamt …, 71034 Böblingen“ über der Empfängeradresse) wird
+ *   abgetrennt – maßgeblich ist die untere, größere Empfänger-PLZ-Zeile.
+ *   Enthält eine Zeile Straße+Hausnummer und PLZ, ist sie eine komplette
+ *   (Absender-)Adresse und gehört nicht zum Empfängerblock.
+ */
+function bereiteZeilenVor(rawInput: string, directory: DirEntry[]): { text: string; senderAbgetrennt: boolean; doppelt: boolean } {
+  let lines = rawInput.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return { text: rawInput, senderAbgetrennt: false, doppelt: false };
+  const normLine = (s: string) => foldPhrase(s.replace(/,/g, ' ')).join(' ');
+  // Doppelte Zeilen: nur die letzte (untere) Kopie behalten.
+  let doppelt = false;
+  const lastIdx = new Map<string, number>();
+  lines.forEach((l, i) => lastIdx.set(normLine(l), i));
+  lines = lines.filter((l, i) => {
+    if (lastIdx.get(normLine(l)) !== i) { doppelt = true; return false; }
+    return true;
+  });
+  const plzOf = (l: string) => l.match(/\b\d{5}\b/)?.[0] ?? null;
+  const plzZeilen = lines.map((l, i) => (plzOf(l) ? i : -1)).filter((i) => i >= 0);
+  let senderAbgetrennt = false;
+  if (plzZeilen.length >= 2) {
+    const knownPlz = new Set(directory.map((e) => e.plz).filter(Boolean));
+    // Empfänger-PLZ: bekannte PLZ gewinnt, sonst die unterste PLZ-Zeile.
+    let empfaenger = plzZeilen[plzZeilen.length - 1];
+    for (const i of plzZeilen) {
+      if (knownPlz.has(plzOf(lines[i]) as string)) empfaenger = i;
+    }
+    if (new Set(plzZeilen.map((i) => plzOf(lines[i]))).size < plzZeilen.length) doppelt = true;
+    // Blockstart: bis zu 3 Zeilen über der Empfänger-PLZ mitnehmen (Name, c/o, Straße),
+    // aber NIE über eine andere PLZ-Zeile (Absender) hinaus.
+    let start = empfaenger;
+    while (start > 0 && empfaenger - start < 3 && !plzOf(lines[start - 1])) start -= 1;
+    if (start > 0) {
+      lines = lines.slice(start);
+      senderAbgetrennt = true;
+    }
+  }
+  return { text: lines.join('\n'), senderAbgetrennt, doppelt };
 }
 
 interface Field {
@@ -125,11 +174,20 @@ export function parseAddress(
 ): ParseResult {
   const dbMatchMode = opts.dbMatchMode ?? 'wahrscheinlich';
   const dbThreshold = DB_MATCH_THRESHOLD[dbMatchMode];
-  const toks = tokenize(rawInput);
+  const vorbereitet = bereiteZeilenVor(rawInput, directory);
+  const toks = tokenize(vorbereitet.text);
   const normalized = toks.map((t) => t.norm).join(' ');
   const errors: string[] = [];
   const reasons: { sev: number; text: string }[] = [];
   const addErr = (e: string) => { if (!errors.includes(e)) errors.push(e); };
+  if (vorbereitet.doppelt) {
+    addErr('Doppelte Adresse');
+    reasons.push({ sev: 2, text: 'Adressblock stand doppelt im Text – nur der untere (Empfänger-)Block wurde verwendet, bitte prüfen.' });
+  }
+  if (vorbereitet.senderAbgetrennt) {
+    addErr('Absender abgetrennt');
+    reasons.push({ sev: 1, text: 'Absenderadresse (eigene PLZ-Zeile über dem Empfänger) wurde ausgeschlossen.' });
+  }
 
   let land = '';
   toks.forEach((t) => {
@@ -253,45 +311,79 @@ export function parseAddress(
   // als Ort interpretiert, weil sie nicht als „used“ markiert sind.
   if (!streetAccepted && plzTok) {
     const plzIdx = toks.indexOf(plzTok);
-    let i = plzIdx - 1;
-    // Hausnummer (Zahlen) überspringen
-    while (i >= 0 && /^\d+$/.test(toks[i].norm)) i--;
-    // Bis zu 3 nicht-numerische, nicht-used Tokens vor der PLZ als Straße nehmen
-    let streetStart = i;
-    let streetCount = 0;
-    while (streetStart >= 0 && streetCount < 3 && !toks[streetStart].used && !/^\d+$/.test(toks[streetStart].norm)) {
-      streetStart--;
-      streetCount++;
+    const mehrzeilig = new Set(toks.map((t) => t.line)).size > 1;
+    let streetToks: Tok[] = [];
+    if (mehrzeilig) {
+      // Zeilenbewusst: Straße steht auf der Zeile ÜBER der PLZ-Zeile (oder davor
+      // auf derselben Zeile) – NIE Namen der Zeile darüber mitnehmen.
+      const davor = toks.slice(0, plzIdx).filter((t) => t.line === plzTok.line && !t.used);
+      if (davor.length > 0) {
+        streetToks = davor.filter((t) => !/^\d+$/.test(t.norm));
+      } else {
+        const prevLine = Math.max(-1, ...toks.filter((t) => t.line < plzTok.line).map((t) => t.line));
+        streetToks = toks.filter((t) => t.line === prevLine && !t.used && !/^\d+$/.test(t.norm));
+        if (streetToks.length > 3) streetToks = streetToks.slice(-3);
+      }
+    } else {
+      // Einzeilig (z. B. Tipptext): bisherige Rückwärtssuche vor der PLZ.
+      let i = plzIdx - 1;
+      while (i >= 0 && /^\d+$/.test(toks[i].norm)) i--;
+      let streetStart = i;
+      let streetCount = 0;
+      while (streetStart >= 0 && streetCount < 3 && !toks[streetStart].used && !/^\d+$/.test(toks[streetStart].norm)) {
+        streetStart--;
+        streetCount++;
+      }
+      streetStart++;
+      if (streetCount > 0 && streetStart < plzIdx) streetToks = toks.slice(streetStart, streetStart + streetCount);
     }
-    streetStart++;
-    if (streetCount > 0 && streetStart < plzIdx) {
-      rawStreet = toks.slice(streetStart, streetStart + streetCount).map((t) => t.raw).join(' ');
-      toks.slice(streetStart, streetStart + streetCount).forEach((t) => { t.used = true; });
+    if (streetToks.length > 0) {
+      rawStreet = streetToks.map((t) => t.raw).join(' ');
+      streetToks.forEach((t) => { t.used = true; });
     }
   }
 
   let ortDisplay = ''; let rawOrt = ''; let ortStatus: Status = 'UNKLAR';
   let ortPercent = 30; let ortNote = 'Kein Ort gelesen.';
   const orte = [...new Set(directory.map((e) => e.ort).filter(Boolean))];
-  let ortBest: { ort: string; dist: number; tok: Tok } | null = null;
-  for (const t of toks) {
-    if (t.used || /^\d+$/.test(t.norm)) continue;
-    for (const o of orte) {
-      const d = damerau(t.norm, foldToken(o));
-      if (!ortBest || d < ortBest.dist) ortBest = { ort: o, dist: d, tok: t };
+  // Ort als PHRASE suchen („Weil im Schönbuch“ sind drei Wörter) – nicht
+  // wortweise, sonst bleibt „im Schönbuch“ als Namensrest übrig.
+  let ortBest: { ort: string; dist: number; start: number; len: number } | null = null;
+  const plzIdxForOrt = plzTok ? toks.indexOf(plzTok) : -1;
+  for (const o of orte) {
+    const phrase = foldPhrase(o);
+    if (phrase.length === 0) continue;
+    for (let i = 0; i + phrase.length <= toks.length; i++) {
+      const win = toks.slice(i, i + phrase.length);
+      if (win.some((t) => t.used || /^\d+$/.test(t.norm))) continue;
+      const dist = win.reduce((s, t, k) => s + damerau(t.norm, phrase[k]), 0);
+      const direktNachPlz = plzIdxForOrt >= 0 && i === plzIdxForOrt + 1 ? -0.5 : 0;
+      if (!ortBest || dist + direktNachPlz < ortBest.dist || (dist === ortBest.dist && phrase.length > ortBest.len)) {
+        ortBest = { ort: o, dist, start: i, len: phrase.length };
+      }
     }
   }
   if (ortBest && ortBest.dist <= 2) {
-    ortBest.tok.used = true; rawOrt = ortBest.tok.raw; ortDisplay = ortBest.ort;
+    const winToks = toks.slice(ortBest.start, ortBest.start + ortBest.len);
+    winToks.forEach((t) => { t.used = true; });
+    rawOrt = winToks.map((t) => t.raw).join(' '); ortDisplay = ortBest.ort;
     if (ortBest.dist === 0) { ortStatus = 'AUTO'; ortPercent = 98; ortNote = 'Passt zu PLZ/Verzeichnis.'; }
     else {
       ortStatus = 'AUTO'; ortPercent = 86; ortNote = `Schreibfehler korrigiert: „${rawOrt}“ → ${ortDisplay}.`;
       addErr('Schreibfehler');
     }
   } else if (plzTok) {
-    const after = toks[toks.indexOf(plzTok) + 1];
-    if (after && !after.used && !/^\d+$/.test(after.norm)) {
-      after.used = true; rawOrt = after.raw; ortDisplay = after.raw;
+    // Fallback zeilenbewusst: ganzer Rest der PLZ-Zeile hinter der PLZ ist der
+    // Ort (mehrwortig!), zusammenhängend und nur solange ungenutzt/nicht-numerisch.
+    const restToks: Tok[] = [];
+    for (let i = toks.indexOf(plzTok) + 1; i < toks.length; i++) {
+      const t = toks[i];
+      if (t.line !== plzTok.line || t.used || /^\d+$/.test(t.norm)) break;
+      restToks.push(t);
+    }
+    if (restToks.length > 0) {
+      restToks.forEach((t) => { t.used = true; });
+      rawOrt = restToks.map((t) => t.raw).join(' '); ortDisplay = rawOrt;
       ortStatus = 'UNKLAR'; ortPercent = 40; ortNote = 'Ort nicht im Verzeichnis.';
       addErr('Ort unbekannt');
       reasons.push({ sev: 3, text: `Ort „${ortDisplay}“ ist unbekannt.` });
@@ -485,8 +577,10 @@ export function parseAddress(
   if (postfach) blockLines.push(`Postfach ${postfach}`);
   else if (streetEntry) blockLines.push(`${streetEntry.strasse}${houseDisplay ? ' ' + houseDisplay : ''}`);
   else if (rawStreet || houseDisplay) blockLines.push(`${rawStreet} ${houseDisplay}`.trim());
-  if (plzDisplay || ortDisplay) blockLines.push(`${plzDisplay} ${ortDisplay}`.trim());
-  if (land) blockLines.push(land);
+  // PLZ-Zeile aus dem ROHWert bauen (plzDisplay kann „→ Vorschlag?“ enthalten);
+  // Land gehört in dieselbe Zeile („D-71093 …“), nicht alsExtra-Zeile darunter.
+  const plzBlock = plzRaw || plzDisplay.replace(/\s*→.*$/, '').replace(/\?$/, '');
+  if (plzBlock || ortDisplay) blockLines.push(`${land ? 'D-' : ''}${plzBlock} ${ortDisplay}`.trim());
   if (blockLines.length === 0) blockLines.push('—');
 
   return {
@@ -578,7 +672,7 @@ const TAGS = ['Unschärfe', 'Folienreflexion', 'Stempel', 'Absender', 'Fenster',
 interface Rec { id: string; value: Record<string, unknown>; created_at: string; updated_at: string }
 
 const LS_PREFIX = 'ocr-videocodierung:';
-const APP_VERSION = '0.1.5'; // bei jedem 0.x-Schritt zusammen mit package.json erhöhen
+const APP_VERSION = '0.1.6'; // bei jedem 0.x-Schritt zusammen mit package.json erhöhen
 function readCollection(collection: string): Rec[] {
   try { return JSON.parse(localStorage.getItem(LS_PREFIX + collection) ?? '[]') as Rec[]; }
   catch { return []; }
@@ -618,6 +712,33 @@ async function createRecord(collection: string, value: Record<string, unknown>, 
   return await api("records.create", { collection, value, idempotency_key: key }) as Rec;
 }
 const newKey = () => `k-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+/* Gelernte Drehung: welche Drehung beim Lesen zuletzt erfolgreich war, wird
+   zuerst probiert (wie das Zeichen-Lernmodell, aber für Lage/Drehung). */
+const LAGE_LERN_KEY = `${LS_PREFIX}lage-lernen-v1`;
+function loadRotationsLernen(): Record<string, number> {
+  try {
+    const p = JSON.parse(localStorage.getItem(LAGE_LERN_KEY) ?? '{}') as Record<string, number>;
+    return p && typeof p === 'object' ? p : {};
+  } catch { return {}; }
+}
+function merkeRotation(rot: number) {
+  try {
+    const m = loadRotationsLernen();
+    const k = String(((rot % 360) + 360) % 360);
+    m[k] = (m[k] ?? 0) + 1;
+    localStorage.setItem(LAGE_LERN_KEY, JSON.stringify(m));
+  } catch { /* ignorieren */ }
+}
+function rotationOrderGelernt(w: number, h: number): number[] {
+  const basis = w >= h ? [0, 180, 90, 270] : [90, 270, 0, 180];
+  const gelernt = Object.entries(loadRotationsLernen())
+    .filter(([, n]) => n > 0)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k]) => Number(k))
+    .filter((v) => [0, 90, 180, 270].includes(v));
+  return [...new Set([...gelernt, ...basis])];
+}
 
 /* Lernende Aliase: wiederholte Straßen-Korrekturen (roh -> richtig) zählen und ab 2x vorschlagen. */
 interface AliasSuggestion { raw: string; canonical: string; plz: string; count: number; rejected?: boolean }
@@ -1890,7 +2011,8 @@ export default function App() {
         const baseImg = await loadImageFromBlob(full.blob);
         const baseW = full.canvasWidth;
         const baseH = full.canvasHeight;
-        const win = detectTextWindow(baseImg);
+        const wins = detectTextWindows(baseImg, { x: 0, y: 0, w: 1, h: 1 }, 3);
+        const win = wins[0] ?? detectTextWindow(baseImg);
         // Fenster aus der Arbeitsebene (ggf. A4-Blattebene) zurück ins Originalfoto
         const toOriginal = (r: RectFrac): RectFrac => {
           if (!full.a4Quad) return r;
@@ -1908,8 +2030,7 @@ export default function App() {
             h: Math.max(0.02, Math.min(1, Math.max(...ys)) - y0),
           };
         };
-        const rotationOrder = (w: number, h: number): number[] =>
-          w >= h ? [0, 180, 90, 270] : [90, 270, 0, 180];
+        const rotationOrder = rotationOrderGelernt;
         const scoreText = (t: string, ws: OcrWord[]) => {
           const plz = /\b\d{5}\b/.test(t);
           const street = /(str\.|straße|strasse|weg|allee|platz|ring|damm|ufer|gasse|chaussee)/i.test(t);
@@ -1930,7 +2051,10 @@ export default function App() {
             };
           };
           try {
-            if (win) {
+            // Kandidaten der Reihe nach: bester Block zuerst, bei Fehlschlag
+            // (keine PLZ) die nächsten Textblöcke – erst dann Stufe 2.
+            for (const win of wins) {
+              if (locatedRect) break;
               const winCanvas = document.createElement('canvas');
               winCanvas.width = Math.max(8, Math.round(win.w * baseW));
               winCanvas.height = Math.max(8, Math.round(win.h * baseH));
@@ -1953,6 +2077,7 @@ export default function App() {
                   if (best?.plz) break;
                 }
                 if (best && best.plz && best.words.length > 0) {
+                  merkeRotation(best.rot);
                   locatedRotation = best.rot;
                   locatedRect = win;
                   locatedWords = best.words;
@@ -1980,6 +2105,7 @@ export default function App() {
                 }
               }
               if (bestFull) {
+                merkeRotation(bestFull.rot);
                 locatedRotation = bestFull.rot;
                 locatedFrameRect = bestFull.rect;
                 locatedWords = bestFull.words;
@@ -2187,9 +2313,17 @@ export default function App() {
       // Vorschläge des Parsers werden damit besser gerankt, nie still ersetzt.
       {
         let lm = lernModell;
-        const plzTok = rawText.match(/\b\d{5}\b/)?.[0];
+        // Empfänger-PLZ fürs Lernen: die PLZ-Zeile, deren Ort zu deiner
+        // Korrektur passt (nicht blind die erste – das kann die Absender-PLZ sein).
+        const plzMatches = [...rawText.matchAll(/\b\d{5}\b/g)];
+        const ortErstesWort = foldToken(corrected.ort.split(/\s+/)[0] ?? '');
+        const plzMatch = plzMatches.find((m) => {
+          const danach = rawText.slice(m.index + m[0].length).trim().split(/\s+/)[0] ?? '';
+          return ortErstesWort && damerau(foldToken(danach), ortErstesWort) <= 1;
+        }) ?? plzMatches[plzMatches.length - 1];
+        const plzTok = plzMatch?.[0];
         if (plzTok && corrected.plz && /^\d{5}$/.test(corrected.plz)) lm = lernenAusPaar(lm, plzTok, corrected.plz);
-        const ortTok = plzTok ? rawText.slice(rawText.indexOf(plzTok) + plzTok.length).trim().split(/\s+/)[0] : '';
+        const ortTok = plzMatch ? rawText.slice(plzMatch.index + plzTok!.length).trim().split(/\s+/)[0] : '';
         if (ortTok && corrected.ort) lm = lernenAusPaar(lm, ortTok, corrected.ort);
         if (rawStreet && corrected.strasse) lm = lernenAusPaar(lm, rawStreet, corrected.strasse);
         if (lm !== lernModell) { saveLernModell(lm); setLernModell(lm); }
@@ -3192,7 +3326,9 @@ export default function App() {
                         <li key={f.key} className="py-2.5">
                           <div className="flex flex-wrap items-baseline gap-x-2">
                             <span className="w-[118px] shrink-0 text-[12px] font-bold uppercase tracking-wide" style={{ color: 'var(--muted)' }}>{f.label}</span>
-                            <span className="min-w-0 flex-1 text-[16px] font-bold [overflow-wrap:anywhere]">{f.value}</span>
+                            {/* Auf dem Handy volle Breite in eigener Zeile – sonst
+                                wird der Wert in der schmalen Spalte mitten im Wort umbrochen */}
+                            <span className="min-w-0 basis-full flex-1 text-[16px] font-bold [overflow-wrap:anywhere] sm:basis-auto">{f.value}</span>
                             <span className="rounded-full px-2 py-0.5 text-[11px] font-extrabold" style={{ background: fs.bg, color: fs.fg }}>{f.status}</span>
                             <span className="font-mono2 w-[52px] text-right text-[14px] font-bold">{f.percent !== null ? `${f.percent} %` : '—'}</span>
                           </div>
