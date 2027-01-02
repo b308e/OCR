@@ -1472,7 +1472,7 @@ export default function App() {
 
   // Erfassung
   const [rawText, setRawText] = useState('');
-  const [engine, setEngine] = useState<'manuell' | 'tesseract' | 'trocr'>('manuell');
+  const [engine, setEngine] = useState<'manuell' | 'tesseract' | 'trocr' | 'tintenfuchs'>('manuell');
   const [engineMsg, setEngineMsg] = useState<string | null>(null);
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoUrl, setPhotoUrl] = useState('');
@@ -2205,6 +2205,10 @@ export default function App() {
         } finally {
           await worker.terminate();
         }
+      } else if (engine === 'tintenfuchs') {
+        setOcrStatus('Tintenfuchs-Handschriftmodell wird geladen (lokal) …');
+        const { recognizeTintenfuchs } = await import('./tintenfuchs');
+        text = await recognizeTintenfuchs(crop.blob, setOcrStatus);
       } else {
         setOcrStatus('TrOCR-Handschriftmodell lädt, erster Lauf kann dauern …');
         const transformers = await import('@huggingface/transformers');
@@ -2903,6 +2907,7 @@ export default function App() {
                     { v: 'manuell', label: 'Manuell / eingefügt' },
                     { v: 'tesseract', label: 'Tesseract deu+eng' },
                     { v: 'trocr', label: 'TrOCR Handschrift (experimentell)' },
+                    { v: 'tintenfuchs', label: 'Tintenfuchs Handschrift (lokal, experimentell)' },
                   ]}
                 />
               </div>
@@ -2919,7 +2924,7 @@ export default function App() {
                   ]}
                 />
                 <p className="mt-1 text-[12px] leading-snug" style={{ color: 'var(--muted)' }}>
-                  Empfehlung: Druckschrift → Kontrast oder Schwarz-Weiß; Handschrift/TrOCR → Graustufen oder Original.
+                  Empfehlung: Druckschrift → Kontrast oder Schwarz-Weiß; Handschrift/TrOCR/Tintenfuchs → Graustufen oder Original.
                 </p>
               </div>
               <div className="mt-3">

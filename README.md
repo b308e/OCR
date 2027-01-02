@@ -59,6 +59,7 @@ git push -u origin main
 ## OCR
 
 - Tesseract.js mit `deu+eng` für Druckschrift und einfache Handschrift-Versuche.
+- Tintenfuchs (lokales CRNN-Handschriftmodell, ONNX im Browser, experimentell) – siehe `docs/OCR_VERGLEICH_TINTENFUCHS.md`.
 - TrOCR über Transformers.js als experimenteller zweiter Handschrift-Versuch.
 - Beim ersten OCR-Lauf werden Modell- und Sprachdaten geladen, Internet nötig.
 - Fälle, Verzeichnis und verkleinerte Fotos liegen lokal im Browser (`localStorage`). Export als JSON oder CSV ist manuell.

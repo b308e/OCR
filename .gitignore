@@ -13,3 +13,8 @@ dist
 # PLZ-Adressdaten werden lokal bereitgestellt und NICHT gepusht
 /public/ocr/
 /public/ocr.zip
+# Lokale Testdaten (Handschrift-Zeilen + Tintenfuchs .pth) und Testergebnisse
+/LESUNG/
+scripts/vergleich_*.json
+/deu.traineddata
+/eng.traineddata
